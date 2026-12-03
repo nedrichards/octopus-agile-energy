@@ -237,7 +237,8 @@ class LocationPortal:
         self.proxy = None
         self.session_path = None
         self.session_proxy = None
-        self.request_proxy = None
+        self.request_path = None
+        self.request_subscription = None
         self._finished = False
         self._lookup_in_progress = False
 
@@ -276,10 +277,12 @@ class LocationPortal:
         return f"octopusagile{secrets.token_hex(8)}"
 
     def _on_create_session_finished(self, proxy, result, _user_data):
-        if self._finished:
-            return
         try:
-            self.session_path = proxy.call_finish(result).unpack()[0]
+            session_path = proxy.call_finish(result).unpack()[0]
+            if self._finished:
+                self._close_handle(proxy, session_path, self.SESSION_INTERFACE)
+                return
+            self.session_path = session_path
             self._create_proxy(self.SESSION_INTERFACE, self.session_path, self._on_session_proxy_ready)
         except GLib.Error:
             self._fail("Could not start location services. Choose your region manually.")
@@ -287,7 +290,10 @@ class LocationPortal:
     def _on_session_proxy_ready(self, proxy):
         self.session_proxy = proxy
         self.session_proxy.connect("g-signal", self._on_session_signal)
-        options = {"handle_token": GLib.Variant("s", self._token())}
+        token = self._token()
+        sender = self.proxy.get_connection().get_unique_name().removeprefix(":").replace(".", "_")
+        self._subscribe_request(f"{self.OBJECT_PATH}/request/{sender}/{token}")
+        options = {"handle_token": GLib.Variant("s", token)}
         self.proxy.call(
             "Start", GLib.Variant("(osa{sv})", (self.session_path, "", options)),
             Gio.DBusCallFlags.NONE, -1, None, self._on_start_finished, None,
@@ -298,17 +304,30 @@ class LocationPortal:
             return
         try:
             request_path = proxy.call_finish(result).unpack()[0]
-            self._create_proxy(self.REQUEST_INTERFACE, request_path, self._on_request_proxy_ready)
+            if self.request_path is not None and request_path != self.request_path:
+                self._unsubscribe_request()
+                self._subscribe_request(request_path)
         except GLib.Error:
             self._fail("Could not request your location. Choose your region manually.")
 
-    def _on_request_proxy_ready(self, proxy):
-        self.request_proxy = proxy
-        self.request_proxy.connect("g-signal", self._on_request_signal)
+    def _subscribe_request(self, path):
+        # The portal may emit Response before our Start completion is dispatched.
+        self.request_path = path
+        self.request_subscription = self.proxy.get_connection().signal_subscribe(
+            self.BUS_NAME, self.REQUEST_INTERFACE, "Response", path, None,
+            Gio.DBusSignalFlags.NONE, self._on_request_signal,
+        )
 
-    def _on_request_signal(self, _proxy, _sender, signal_name, parameters):
-        if signal_name != "Response" or self._finished:
+    def _unsubscribe_request(self):
+        if self.request_subscription is not None:
+            self.proxy.get_connection().signal_unsubscribe(self.request_subscription)
+        self.request_subscription = None
+        self.request_path = None
+
+    def _on_request_signal(self, _connection, _sender, path, _interface, _signal, parameters):
+        if path != self.request_path or self._finished:
             return
+        self._unsubscribe_request()
         response_code = parameters.unpack()[0]
         if response_code != 0:
             self._fail("Location permission was not granted. Choose your region manually.")
@@ -381,17 +400,22 @@ class LocationPortal:
         finally:
             self.close()
 
+    def _close_handle(self, proxy, path, interface):
+        with suppress(GLib.Error):
+            proxy.get_connection().call(
+                self.BUS_NAME, path, interface, "Close", None, None, Gio.DBusCallFlags.NONE, -1, None,
+            )
+
     def close(self):
         """Close the portal session without retaining any received location data."""
         self._finished = True
-        if self.session_proxy is not None and self.session_path is not None:
-            with suppress(GLib.Error):
-                self.session_proxy.call(
-                    "Close", None, Gio.DBusCallFlags.NONE, -1, None, None, None
-                )
+        if self.request_path is not None:
+            self._close_handle(self.proxy, self.request_path, self.REQUEST_INTERFACE)
+            self._unsubscribe_request()
+        if self.proxy is not None and self.session_path is not None:
+            self._close_handle(self.proxy, self.session_path, self.SESSION_INTERFACE)
         self.session_path = None
         self.session_proxy = None
-        self.request_proxy = None
         self.proxy = None
 
     cancel = close
