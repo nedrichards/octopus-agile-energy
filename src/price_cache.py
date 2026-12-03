@@ -1,3 +1,4 @@
+import math
 from datetime import UTC, datetime, time, timedelta
 
 from .uk_time import UK_TIMEZONE
@@ -39,6 +40,8 @@ def rates_cover_expected_horizon(rates, now: datetime, tariff_type: str = "") ->
     intervals = []
     for rate in rates or ():
         try:
+            if not math.isfinite(float(rate["value_inc_vat"])):
+                continue
             valid_from = rate["valid_from"]
             valid_to = rate["valid_to"]
             if isinstance(valid_from, str):
@@ -49,7 +52,7 @@ def rates_cover_expected_horizon(rates, now: datetime, tariff_type: str = "") ->
                 valid_from = valid_from.replace(tzinfo=UTC)
             if valid_to.tzinfo is None:
                 valid_to = valid_to.replace(tzinfo=UTC)
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
             continue
         if valid_to > valid_from:
             intervals.append((valid_from, valid_to))

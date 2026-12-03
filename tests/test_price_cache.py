@@ -18,7 +18,11 @@ class PriceCacheTests(unittest.TestCase):
         rates = []
         cursor = start
         while cursor < end:
-            rates.append({"valid_from": cursor, "valid_to": cursor + timedelta(minutes=30)})
+            rates.append({
+                "valid_from": cursor,
+                "valid_to": cursor + timedelta(minutes=30),
+                "value_inc_vat": 20,
+            })
             cursor += timedelta(minutes=30)
         return rates
 
@@ -42,20 +46,20 @@ class PriceCacheTests(unittest.TestCase):
     def test_post_release_cache_is_stale_when_tomorrow_is_missing(self):
         now = datetime(2026, 7, 25, 15, 30, tzinfo=UTC)
         cache_mtime = datetime(2026, 7, 25, 15, 5, tzinfo=UTC)
-        rates = [{"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-25T23:00:00Z"}]
+        rates = [{"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-25T23:00:00Z", "value_inc_vat": 20}]
 
         self.assertTrue(is_rates_cache_stale(cache_mtime, now, rates))
 
     def test_post_release_rates_cover_tomorrow_through_gb_midnight(self):
         now = datetime(2026, 7, 25, 15, 30, tzinfo=UTC)
-        rates = [{"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-26T23:00:00Z"}]
+        rates = [{"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-26T23:00:00Z", "value_inc_vat": 20}]
 
         self.assertEqual(expected_rates_horizon(now), datetime(2026, 7, 26, 23, tzinfo=UTC))
         self.assertTrue(rates_cover_expected_horizon(rates, now))
 
     def test_horizon_is_incomplete_when_current_half_hour_is_missing(self):
         now = datetime(2026, 7, 25, 15, 30, tzinfo=UTC)
-        rates = [{"valid_from": "2026-07-25T16:00:00Z", "valid_to": "2026-07-26T23:00:00Z"}]
+        rates = [{"valid_from": "2026-07-25T16:00:00Z", "valid_to": "2026-07-26T23:00:00Z", "value_inc_vat": 20}]
 
         self.assertFalse(rates_cover_expected_horizon(rates, now))
 
@@ -82,11 +86,25 @@ class PriceCacheTests(unittest.TestCase):
     def test_horizon_is_incomplete_when_internal_half_hour_is_missing(self):
         now = datetime(2026, 7, 25, 15, 30, tzinfo=UTC)
         rates = [
-            {"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-25T16:00:00Z"},
-            {"valid_from": "2026-07-25T16:30:00Z", "valid_to": "2026-07-26T23:00:00Z"},
+            {"valid_from": "2026-07-25T15:00:00Z", "valid_to": "2026-07-25T16:00:00Z", "value_inc_vat": 20},
+            {"valid_from": "2026-07-25T16:30:00Z", "valid_to": "2026-07-26T23:00:00Z", "value_inc_vat": 20},
         ]
 
         self.assertFalse(rates_cover_expected_horizon(rates, now))
+
+    def test_horizon_is_incomplete_when_a_half_hour_has_no_usable_price(self):
+        now = datetime(2026, 7, 25, 15, 30, tzinfo=UTC)
+        rates = self.build_half_hour_rates(now, expected_rates_horizon(now))
+        for price in (None, "unavailable", float("nan"), float("inf")):
+            with self.subTest(price=price):
+                rates[1]["value_inc_vat"] = price
+                self.assertFalse(rates_cover_expected_horizon(rates, now))
+                self.assertTrue(is_rates_cache_stale(now, now, rates))
+
+        del rates[1]["value_inc_vat"]
+        self.assertFalse(rates_cover_expected_horizon(rates, now))
+        rates[1]["value_inc_vat"] = "-2.5"
+        self.assertTrue(rates_cover_expected_horizon(rates, now))
 
     def test_expected_horizon_observes_autumn_clock_change(self):
         now = datetime(2026, 10, 24, 15, 30, tzinfo=UTC)

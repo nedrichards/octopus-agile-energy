@@ -76,12 +76,12 @@ def format_timer_slot_detail(slot, best_average_price):
 
 
 def format_price_delta(average_price, best_average_price):
-    delta_pence = max(0, (average_price - best_average_price) * 100)
-    if delta_pence < 0.05:
+    delta_pence = (average_price - best_average_price) * 100
+    if abs(delta_pence) < 0.05:
         return None
 
-    delta_text = f"{delta_pence:.1f}".rstrip('0').rstrip('.')
-    return f"+{delta_text}p/kWh"
+    delta_text = f"{delta_pence:+.1f}".rstrip('0').rstrip('.')
+    return f"{delta_text}p/kWh"
 
 
 def format_price_comparison(average_price, best_average_price):
