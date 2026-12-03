@@ -67,6 +67,17 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.35" date="2026-12-03">
+      <description>
+        <p>Usage shows recent readings and spend while older history imports in the background.</p>
+        <ul>
+          <li>Try other eligible meters when Octopus no longer serves readings for one meter</li>
+          <li>Keep usage and historical costs tied to the selected meter and preserve complete cached days</li>
+          <li>Improve account setup, location detection and opening Preferences from the app launcher</li>
+          <li>Correct historical day and night rates and appliance timer savings</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.34" date="2026-11-05">
       <description>
         <p>This release helps recover missing usage history and makes Preferences clearer.</p>
