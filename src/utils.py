@@ -1,12 +1,14 @@
+import fcntl
 import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 import weakref
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 from gi.repository import GLib
 
@@ -61,6 +63,19 @@ class CacheManager:
         hashed_key = hashlib.sha256(key.encode('utf-8')).hexdigest()
         return os.path.join(self.cache_dir, hashed_key + ".json")
 
+    @staticmethod
+    def _file_signature(file_stat):
+        return file_stat.st_dev, file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size
+
+    @contextmanager
+    def _lock_cache_directory(self):
+        fd = os.open(self.cache_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def get(self, key: str) -> tuple[dict | None, float | None]:
         """
         Retrieves data from cache if available.
@@ -69,31 +84,26 @@ class CacheManager:
         """
         self._ensure_initialized()
         filepath = self._get_cache_filepath(key)
-        if not os.path.exists(filepath):
-            self._memory_cache.pop(filepath, None)
-            return None, None
-
         try:
-            file_stat = os.stat(filepath)
-            signature = (file_stat.st_mtime_ns, file_stat.st_size)
-            memory_entry = self._memory_cache.get(filepath)
-            if memory_entry and memory_entry[0] == signature:
-                return memory_entry[1], file_stat.st_mtime
-
             with open(filepath, encoding='utf-8') as f:
+                file_stat = os.fstat(f.fileno())
+                signature = self._file_signature(file_stat)
+                memory_entry = self._memory_cache.get(filepath)
+                if memory_entry and memory_entry[0] == signature:
+                    return memory_entry[1], file_stat.st_mtime
+
                 data = json.load(f)
             if not isinstance(data, (dict, list)):
                 raise TypeError("Unexpected cache payload type")
             self._memory_cache[filepath] = (signature, data)
             return data, file_stat.st_mtime
-        except (json.JSONDecodeError, OSError, TypeError) as exc:
+        except FileNotFoundError:
+            self._memory_cache.pop(filepath, None)
+            return None, None
+        except (OSError, TypeError, ValueError) as exc:
             self._memory_cache.pop(filepath, None)
             logger.error("Cache read failed: %s", type(exc).__name__)
-            if os.path.exists(filepath):
-                try:
-                    os.remove(filepath)
-                except OSError as rm_e:
-                    logger.error("Failed to remove a corrupted cache file: %s", type(rm_e).__name__)
+            # An atomic writer may already have replaced the unreadable file.
             return None, None
 
     def set(self, key: str, data: dict | list) -> None:
@@ -119,12 +129,13 @@ class CacheManager:
                 json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())  # Ensure data is flushed to disk
+                signature = self._file_signature(os.fstat(f.fileno()))
 
             # Atomically replace the old file with the new one
-            os.replace(temp_filepath, filepath)
-            temp_filepath = None
-            file_stat = os.stat(filepath)
-            self._memory_cache[filepath] = ((file_stat.st_mtime_ns, file_stat.st_size), data)
+            with self._lock_cache_directory():
+                os.replace(temp_filepath, filepath)
+                temp_filepath = None
+            self._memory_cache[filepath] = (signature, data)
             logger.debug("Cache updated")
         except (OSError, TypeError, ValueError) as exc:
             logger.error("Cache write failed: %s", type(exc).__name__)
@@ -137,16 +148,20 @@ class CacheManager:
 
     def cleanup(self) -> None:
         """Removes cache files older than the specified expiry days."""
-        if not os.path.exists(self.cache_dir):
-            return
-
         cutoff = time.time() - (self.cache_expiry_days * 86400)
-        for filename in os.listdir(self.cache_dir):
-            filepath = os.path.join(self.cache_dir, filename)
-            try:
-                if os.path.isfile(filepath) and os.path.getmtime(filepath) < cutoff:
-                    os.remove(filepath)
-                    self._memory_cache.pop(filepath, None)
-                    logger.debug("Removed expired cache file: %s", filename)
-            except OSError as e:
-                logger.warning("Error removing an expired cache file: %s", type(e).__name__)
+        try:
+            with self._lock_cache_directory(), os.scandir(self.cache_dir) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"[0-9a-f]{64}\.json", entry.name):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                            os.remove(entry.path)
+                            self._memory_cache.pop(entry.path, None)
+                            logger.debug("Removed expired cache file: %s", entry.name)
+                    except OSError as exc:
+                        logger.warning("Error removing an expired cache file: %s", type(exc).__name__)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning("Error scanning the cache directory: %s", type(exc).__name__)
