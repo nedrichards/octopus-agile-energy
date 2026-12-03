@@ -80,10 +80,11 @@ def save_api_key_async(api_key, on_saved):
             saved = (Secret.password_store_finish(result) if api_key
                      else Secret.password_clear_finish(result))
             # Clearing an already empty store is a successful user operation.
-            on_saved(bool(saved) if api_key else True)
+            succeeded = bool(saved) if api_key else True
         except GLib.Error as exc:
             logger.error("Failed to save API key in secret service: %s", type(exc).__name__)
-            on_saved(False)
+            succeeded = False
+        on_saved(succeeded)
 
     if api_key:
         Secret.password_store(SECRET_SCHEMA, SECRET_ATTRIBUTES, Secret.COLLECTION_DEFAULT,

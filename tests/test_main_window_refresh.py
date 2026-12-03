@@ -427,6 +427,7 @@ class UsageRefreshTests(unittest.TestCase):
                         "samples": [],
                         "daily_costs": [],
                         "daily_usage_archive": [],
+                        "cost_archive_backfilled": True,
                     },
                     100.0,
                 )
@@ -435,6 +436,8 @@ class UsageRefreshTests(unittest.TestCase):
 
         with patch("src.ui.main_window.time", Mock(wraps=time, time=Mock(return_value=101.0))):
             self.assertTrue(MainWindow._usage_cache_is_fresh(window, "A-TEST"))
+            window._get_usage_cache.return_value[0]["cost_archive_backfilled"] = False
+            self.assertFalse(MainWindow._usage_cache_is_fresh(window, "A-TEST"))
 
     def test_seasonal_view_keeps_cost_modes_disabled(self):
         window = SimpleNamespace(

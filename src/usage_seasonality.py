@@ -1,7 +1,8 @@
 import calendar
 from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 
-from .uk_time import UK_TIMEZONE, latest_complete_local_day
+from .uk_time import UK_TIMEZONE, is_complete_usage_day, latest_complete_local_day
 
 USAGE_ARCHIVE_DAYS = 5 * 366
 SEASONAL_COMPARISON_DAYS = 28
@@ -9,26 +10,27 @@ MIN_COMPARISON_COVERAGE_DAYS = 24
 
 
 def build_daily_usage_archive(samples: list[dict]) -> list[dict]:
-    """Collapse half-hourly or API-grouped consumption records into GB days."""
-    totals = {}
+    """Collapse distinct half-hourly consumption records into GB days."""
+    by_start = {}
     for sample in samples:
-        interval_start = sample.get("interval_start")
-        consumption = sample.get("consumption")
-        if interval_start is None or consumption is None:
-            continue
         try:
-            start = datetime.fromisoformat(interval_start)
-            if start.tzinfo is None:
-                start = start.replace(tzinfo=UTC)
-            day_key = start.astimezone(UK_TIMEZONE).date().isoformat()
-            totals[day_key] = totals.get(day_key, 0.0) + float(consumption)
+            start = datetime.fromisoformat(sample.get("interval_start"))
+            consumption = float(sample.get("consumption"))
         except (TypeError, ValueError):
             continue
+        if not isfinite(consumption):
+            continue
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=UTC)
+        by_start[start.astimezone(UTC)] = consumption
 
-    return [
-        {"date": day_key, "kwh": totals[day_key]}
-        for day_key in sorted(totals)
-    ]
+    totals = {}
+    for start, consumption in by_start.items():
+        day_key = start.astimezone(UK_TIMEZONE).date().isoformat()
+        day = totals.setdefault(day_key, {"date": day_key, "kwh": 0.0, "sample_count": 0})
+        day["kwh"] += consumption
+        day["sample_count"] += 1
+    return [totals[day] for day in sorted(totals)]
 
 
 def merge_daily_usage_archive(cached_archive, fresh_archive, now=None):
@@ -41,12 +43,30 @@ def merge_daily_usage_archive(cached_archive, fresh_archive, now=None):
             kwh = float(record.get("kwh"))
         except (TypeError, ValueError):
             continue
-        if day >= cutoff:
+        if not isfinite(kwh):
+            continue
+        if day >= cutoff and should_replace_daily_usage(by_date.get(day, {}), record):
             by_date[day] = {"date": day.isoformat(), "kwh": kwh,
                            **{key: record[key] for key in (
                                "energy_cost_gbp", "matched_kwh", "sample_count", "missing_rate_count"
                            ) if key in record}}
     return [by_date[day] for day in sorted(by_date)]
+
+
+def should_replace_daily_usage(previous, fresh):
+    previous_count = previous.get("sample_count", 0)
+    if not is_complete_usage_day(fresh.get("date"), previous_count):
+        return True
+
+    sample_count = fresh.get("sample_count", 0)
+    if sample_count < previous_count:
+        return False
+    if sample_count == previous_count and "energy_cost_gbp" in previous:
+        return (
+            "energy_cost_gbp" in fresh
+            and fresh.get("missing_rate_count", 0) <= previous.get("missing_rate_count", 0)
+        )
+    return True
 
 
 def build_seasonal_usage_insight(daily_archive, synced_at):
@@ -105,6 +125,10 @@ def _parse_archive(daily_archive, latest_complete):
             day = date.fromisoformat(record.get("date", ""))
             kwh = float(record.get("kwh"))
         except (TypeError, ValueError):
+            continue
+        if not isfinite(kwh):
+            continue
+        if "sample_count" in record and not is_complete_usage_day(record["date"], record["sample_count"]):
             continue
         if latest_complete is None or day <= latest_complete:
             by_date[day] = kwh

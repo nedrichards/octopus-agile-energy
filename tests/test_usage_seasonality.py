@@ -30,7 +30,7 @@ class UsageSeasonalityTests(unittest.TestCase):
             {"interval_start": "2026-07-02T00:00:00Z", "consumption": 2.0},
         ])
 
-        self.assertEqual(archive, [{"date": "2026-07-02", "kwh": 3.0}])
+        self.assertEqual(archive, [{"date": "2026-07-02", "kwh": 3.0, "sample_count": 2}])
 
     def test_archive_merge_replaces_overlap_and_prunes_old_days(self):
         now = datetime(2026, 8, 16, tzinfo=UTC)
@@ -50,6 +50,16 @@ class UsageSeasonalityTests(unittest.TestCase):
             {"date": "2026-08-01", "kwh": 7.0},
             {"date": "2026-08-02", "kwh": 6.0},
         ])
+
+    def test_partial_day_cannot_replace_complete_archive_day(self):
+        complete = {"date": "2026-10-25", "kwh": 8.0, "sample_count": 50}
+        partial = {"date": "2026-10-25", "kwh": 1.0, "sample_count": 48}
+        now = datetime(2026, 10, 26, tzinfo=UTC)
+        self.assertEqual(merge_daily_usage_archive([complete], [partial], now), [complete])
+        result = build_seasonal_usage_insight([partial, complete], now)
+        self.assertEqual(result["annual_average"], 8.0)
+        result = build_seasonal_usage_insight([partial], now)
+        self.assertIsNone(result["annual_average"])
 
     def test_seasonal_comparison_uses_same_period_last_year(self):
         latest = date(2026, 8, 15)

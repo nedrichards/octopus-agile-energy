@@ -79,6 +79,29 @@ class HistoricalCostsTests(unittest.TestCase):
         self.assertEqual(periods[0]["valid_from"], datetime(2026, 3, 1, tzinfo=UTC))
         self.assertEqual(periods[0]["valid_to"], datetime(2026, 3, 2, tzinfo=UTC))
 
+    def test_missing_consumption_and_duplicate_instants_do_not_inflate_coverage(self):
+        start = datetime(2026, 10, 25, tzinfo=UTC)
+        tariff = [{"tariff_code": "TARIFF", "valid_from": start}]
+        samples = [
+            {"interval_start": "2026-10-25T00:30:00Z", "consumption": 3.0},
+            {"interval_start": "2026-10-25T01:30:00+01:00", "consumption": 1.0},
+            {"interval_start": "2026-10-25T01:30:00+00:00", "consumption": 2.0},
+            {"interval_start": "2026-10-25T02:00:00Z"},
+            {"interval_start": "2026-10-25T02:30:00Z", "consumption": "NaN"},
+        ]
+        rates = {"TARIFF": [
+            {"valid_from": start.isoformat(), "valid_to": "2026-10-25T01:00:00Z", "value_inc_vat": 0},
+            {"valid_from": "2026-10-25T01:00:00Z"},
+        ]}
+        day = build_daily_costs(samples, tariff, rates, {})[0]
+
+        self.assertEqual(day["sample_count"], 2)
+        self.assertEqual(day["kwh"], 3.0)
+        self.assertEqual(day["missing_rate_count"], 1)
+        self.assertEqual(day["matched_kwh"], 1.0)
+        self.assertIsNone(day["standing_charge_gbp"])
+        self.assertIsNone(day["total_cost_gbp"])
+
     def test_build_daily_costs_matches_usage_to_rates_and_standing_charge(self):
         tariff_code = "E-1R-AGILE-FLEX-22-11-25-C"
         samples = [

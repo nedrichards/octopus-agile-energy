@@ -16,6 +16,10 @@ OCTOPUS_API_HOST = "api.octopus.energy"
 class OctopusApiError(Exception):
     """Raised when the tariff API returns an error response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def _validate_authenticated_url(url: str) -> None:
     """Prevent API credentials being sent to an API-supplied pagination host."""
@@ -34,21 +38,40 @@ def _validate_authenticated_url(url: str) -> None:
         raise OctopusApiError("Refusing to send account credentials to an untrusted API URL.")
 
 
-def _build_auth(use_api_key: bool):
-    if not use_api_key:
-        return None
-
-    api_key = get_api_key()
+def _build_auth(api_key: str | None):
+    if api_key is None:
+        api_key = get_api_key()
     if not api_key:
         raise OctopusApiError("Missing API key.")
 
     return HTTPBasicAuth(api_key, "")
 
 
+def _request_type(url: str) -> str:
+    # Path components can contain account and meter identifiers. Return only
+    # known route names, including for requests to API-provided pagination URLs.
+    match urlsplit(url).path.strip("/").split("/"):
+        case ["v1", "accounts", _]:
+            return "account"
+        case ["v1", "electricity-meter-points", _, "meters", _, "consumption"]:
+            return "consumption"
+        case ["v1", "products"]:
+            return "product-list"
+        case ["v1", "products", _]:
+            return "product-details"
+        case ["v1", "products", _, "electricity-tariffs", _, endpoint] if endpoint in {
+            "standard-unit-rates", "day-unit-rates", "night-unit-rates", "standing-charges",
+        }:
+            return endpoint
+        case _:
+            return "unknown"
+
+
 def get_json(
     url: str,
     *,
     use_api_key: bool = False,
+    api_key: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
@@ -59,10 +82,11 @@ def get_json(
         OctopusApiError: If authentication is missing or response is not successful.
         requests.exceptions.RequestException: For network-level failures.
     """
-    if use_api_key:
+    auth = None
+    if use_api_key or api_key is not None:
         _validate_authenticated_url(url)
+        auth = _build_auth(api_key)
 
-    auth = _build_auth(use_api_key)
     request_client = session or requests
     response = request_client.get(url, timeout=timeout, auth=auth)
 
@@ -73,12 +97,12 @@ def get_json(
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as exc:
-        logger.error("Octopus API HTTP error: status=%s", response.status_code)
+        logger.error("Octopus API HTTP error: status=%s request=%s", response.status_code, _request_type(url))
         detail = _extract_error_detail(response)
         message = f"API request failed with status {response.status_code}."
         if detail:
             message = f"{message} {detail}"
-        raise OctopusApiError(message) from exc
+        raise OctopusApiError(message, status_code=response.status_code) from exc
 
     try:
         payload = response.json()

@@ -1,5 +1,6 @@
 from bisect import bisect_right
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 
 from .price_bands import (
     PRICE_BAND_HIGH,
@@ -20,16 +21,21 @@ def parse_octopus_datetime(value):
     return parsed
 
 
-def build_tariff_periods(account_data, period_start, period_end):
+def build_tariff_periods(account_data, period_start, period_end, *, mpan=None):
     periods = []
     seen = set()
 
     for property_data in account_data.get("properties", []):
         for meter_point in property_data.get("electricity_meter_points", []):
+            if mpan is not None and str(meter_point.get("mpan")) != mpan:
+                continue
             for agreement in meter_point.get("agreements", []):
                 tariff_code = agreement.get("tariff_code")
-                valid_from = parse_octopus_datetime(agreement.get("valid_from"))
-                valid_to = parse_octopus_datetime(agreement.get("valid_to")) or period_end
+                try:
+                    valid_from = parse_octopus_datetime(agreement.get("valid_from"))
+                    valid_to = parse_octopus_datetime(agreement.get("valid_to")) or period_end
+                except (TypeError, ValueError):
+                    continue
                 if not tariff_code or not valid_from:
                     continue
 
@@ -51,11 +57,14 @@ def get_usage_period(samples):
     starts = []
     ends = []
     for sample in samples:
-        start = parse_octopus_datetime(sample.get("interval_start"))
+        try:
+            start = parse_octopus_datetime(sample.get("interval_start"))
+            end = parse_octopus_datetime(sample.get("interval_end"))
+        except (TypeError, ValueError):
+            continue
         if not start:
             continue
 
-        end = parse_octopus_datetime(sample.get("interval_end"))
         if not end:
             end = start + timedelta(minutes=30)
         starts.append(start)
@@ -79,16 +88,17 @@ def build_daily_costs(samples, tariff_periods, rates_by_tariff, standing_charges
         for tariff_code, records in standing_charges_by_tariff.items()
     }
 
+    consumption_by_start = {}
     for sample in samples:
-        start = parse_octopus_datetime(sample.get("interval_start"))
-        if not start:
-            continue
-
         try:
-            consumption = float(sample.get("consumption", 0.0))
+            start = parse_octopus_datetime(sample.get("interval_start"))
+            consumption = float(sample.get("consumption"))
         except (TypeError, ValueError):
             continue
+        if start and isfinite(consumption):
+            consumption_by_start[start.astimezone(UTC)] = consumption
 
+    for start, consumption in consumption_by_start.items():
         day_key = start.astimezone(UK_TIMEZONE).date().isoformat()
         day = daily.setdefault(
             day_key,
@@ -96,8 +106,8 @@ def build_daily_costs(samples, tariff_periods, rates_by_tariff, standing_charges
                 "date": day_key,
                 "kwh": 0.0,
                 "energy_cost_gbp": 0.0,
-                "standing_charge_gbp": 0.0,
-                "total_cost_gbp": 0.0,
+                "standing_charge_gbp": None,
+                "total_cost_gbp": None,
                 "matched_kwh": 0.0,
                 "cheap_kwh": 0.0,
                 "negative_kwh": 0.0,
@@ -112,11 +122,11 @@ def build_daily_costs(samples, tariff_periods, rates_by_tariff, standing_charges
 
         tariff_code = _find_tariff_code(tariff_lookup, start)
         rate = _find_record(rates_lookup.get(tariff_code, []), start) if tariff_code else None
-        if not rate:
+        unit_rate_gbp = _record_price_gbp(rate)
+        if unit_rate_gbp is None:
             day["missing_rate_count"] += 1
             continue
 
-        unit_rate_gbp = float(rate.get("value_inc_vat", 0.0)) / 100.0
         price_band = get_price_band(unit_rate_gbp)
         day["matched_kwh"] += consumption
         if price_band == PRICE_BAND_NEGATIVE:
@@ -135,11 +145,22 @@ def build_daily_costs(samples, tariff_periods, rates_by_tariff, standing_charges
             if tariff_code
             else None
         )
-        if standing_charge:
-            day["standing_charge_gbp"] = float(standing_charge.get("value_inc_vat", 0.0)) / 100.0
-        day["total_cost_gbp"] = day["energy_cost_gbp"] + day["standing_charge_gbp"]
+        standing_charge_gbp = _record_price_gbp(standing_charge)
+        if standing_charge_gbp is not None:
+            day["standing_charge_gbp"] = standing_charge_gbp
+            day["total_cost_gbp"] = day["energy_cost_gbp"] + standing_charge_gbp
 
     return [daily[key] for key in sorted(daily)]
+
+
+def _record_price_gbp(record):
+    if record is None:
+        return None
+    try:
+        value = float(record.get("value_inc_vat"))
+    except (TypeError, ValueError):
+        return None
+    return value / 100 if isfinite(value) else None
 
 
 def _prepare_tariff_lookup(tariff_periods):
@@ -157,8 +178,11 @@ def _prepare_tariff_lookup(tariff_periods):
 def _prepare_record_lookup(records):
     prepared = []
     for record in records:
-        valid_from = parse_octopus_datetime(record.get("valid_from"))
-        valid_to = parse_octopus_datetime(record.get("valid_to")) or datetime.max.replace(tzinfo=UTC)
+        try:
+            valid_from = parse_octopus_datetime(record.get("valid_from"))
+            valid_to = parse_octopus_datetime(record.get("valid_to")) or datetime.max.replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            continue
         if valid_from:
             prepared.append((valid_from, valid_to, record))
     ranges = sorted(prepared, key=lambda item: item[0])

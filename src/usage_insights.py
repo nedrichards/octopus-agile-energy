@@ -1,5 +1,6 @@
 import calendar
 from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 
 from .price_bands import (
     HIGH_PRICE_THRESHOLD_GBP,
@@ -425,13 +426,16 @@ def _parse_samples(samples: list[dict]):
             start = datetime.fromisoformat(interval_start)
             if start.tzinfo is None:
                 start = start.replace(tzinfo=UTC)
+            consumption = float(consumption)
+            if not isfinite(consumption):
+                continue
             local_start = start.astimezone(UK_TIMEZONE)
             parsed_by_start[start.astimezone(UTC)] = {
                 "start": start,
                 "local_start": local_start,
                 "day_key": local_start.date().isoformat(),
                 "slot_key": f"{local_start.hour:02d}:{local_start.minute:02d}",
-                "consumption": float(consumption),
+                "consumption": consumption,
             }
         except (TypeError, ValueError):
             continue

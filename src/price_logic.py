@@ -1,3 +1,4 @@
+from bisect import bisect_right
 from datetime import UTC, datetime, time, timedelta
 from itertools import pairwise
 
@@ -149,20 +150,33 @@ def build_dual_register_price_windows(
     # https://octopus.energy/help-and-faqs/articles/what-is-an-economy-7-meter-and-tariff/
     night_start=time(0, 30),
     night_end=time(7, 30),
+    *,
+    respect_validity=False,
 ):
     """
     Expands day/night unit-rate records into the half-hour windows used by the chart.
     The Economy 7 switching times are treated as UTC clock times.
+    Historical costing requires a dated rate covering each entire half-hour.
     """
     current = _floor_to_half_hour(period_start.astimezone(UTC))
     period_end = period_end.astimezone(UTC)
-    day_rate = _representative_register_rate(day_rates, current, period_end)
-    night_rate = _representative_register_rate(night_rates, current, period_end)
+    if respect_validity:
+        day_lookup = _dated_register_lookup(day_rates)
+        night_lookup = _dated_register_lookup(night_rates)
+    else:
+        day_rate = _representative_register_rate(day_rates, current, period_end)
+        night_rate = _representative_register_rate(night_rates, current, period_end)
     prices = []
 
     while current < period_end:
         next_slot = current + timedelta(minutes=30)
-        rate = night_rate if _is_night_slot(current, night_start, night_end) else day_rate
+        night = _is_night_slot(current, night_start, night_end)
+        if respect_validity:
+            starts, ranges = night_lookup if night else day_lookup
+            index = bisect_right(starts, current) - 1
+            rate = ranges[index][2] if index >= 0 and next_slot <= ranges[index][1] else None
+        else:
+            rate = night_rate if night else day_rate
         if rate:
             prices.append({
                 'valid_from': current.isoformat().replace("+00:00", "Z"),
@@ -210,6 +224,16 @@ def _representative_register_rate(rates, period_start, period_end):
     return min(parsed_rates, key=lambda item: item[1])[0]
 
 
+def _dated_register_lookup(rates):
+    ranges = []
+    for rate in rates:
+        parsed = _parse_rate_window(rate)
+        if parsed and parsed[0] < parsed[1] and "value_inc_vat" in rate:
+            ranges.append((*parsed, rate))
+    ranges.sort(key=lambda item: item[0])
+    return [start for start, _, _ in ranges], ranges
+
+
 def _parse_rate_window(rate):
     try:
         valid_from = datetime.fromisoformat(rate['valid_from'])
@@ -221,6 +245,8 @@ def _parse_rate_window(rate):
     except (KeyError, ValueError, TypeError):
         return None
 
+    if valid_from.tzinfo is None or valid_to.tzinfo is None:
+        return None
     return valid_from, valid_to
 
 
@@ -250,3 +276,30 @@ def build_region_to_tariffs_map(product_data, region_code_to_name):
             })
 
     return region_to_tariffs_map
+
+
+def infer_tariff_type_from_code(tariff_code):
+    normalized = tariff_code.upper().replace("_", "-")
+    if "INTELLI" in normalized:
+        return "INTELLIGENT"
+    if "GO" in normalized.split("-"):
+        return "GO"
+    return "AGILE"
+
+
+def get_tariff_options(catalogue, region_code, tariff_type, saved_code):
+    """Include a compatible saved tariff even when it is absent from the catalogue."""
+    tariffs = catalogue.get(region_code, [])
+    for index, tariff in enumerate(tariffs):
+        if tariff["code"] == saved_code:
+            return tariffs, index
+
+    if (
+        region_code
+        and saved_code.startswith(("E-1R-", "E-2R-"))
+        and extract_product_code(saved_code)
+        and saved_code.endswith(f"-{region_code.removeprefix('_')}")
+        and infer_tariff_type_from_code(saved_code) == tariff_type
+    ):
+        return [*tariffs, {"code": saved_code, "full_name": f"Saved tariff ({saved_code})"}], len(tariffs)
+    return tariffs, 0

@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from src.octopus_api import OctopusApiError
 from src.price_bands import PRICE_BAND_VERSION
-from src.usage_history import USAGE_CACHE_VERSION, get_usage_repair_ranges, repair_usage_history
+from src.usage_history import USAGE_CACHE_VERSION, MeterSamples, get_usage_repair_ranges, repair_usage_history
 
 NOW = datetime(2026, 11, 5, 12, tzinfo=UTC)
 
@@ -54,11 +54,12 @@ class UsageRepairTests(unittest.TestCase):
 
     def test_empty_response_is_checked_without_erasing_cached_data(self):
         data = cache()
-        with patch('src.usage_history._fetch_usage_samples', return_value=[]), \
+        with patch('src.usage_history._fetch_usage_samples', return_value=MeterSamples([])), \
              patch('src.usage_history.build_historical_usage_costs', return_value=[]):
             result = repair_usage_history({}, data, NOW)
         assert result['daily_usage_archive'] == data['daily_usage_archive']
         assert result['repair_checked_days']['2026-10-21'] == NOW.isoformat()
+        assert not result['cost_archive_backfilled']
         assert not get_usage_repair_ranges(result, NOW)
 
     def test_network_failure_does_not_mark_checked_or_mutate_cache(self):
@@ -73,7 +74,7 @@ class UsageRepairTests(unittest.TestCase):
         sample = {'interval_start': '2026-10-20T01:00:00Z', 'consumption': 0.5}
         cost = {'date': '2026-10-20', 'sample_count': 48, 'kwh': 2, 'energy_cost_gbp': -1,
                 'missing_rate_count': 0}
-        with patch('src.usage_history._fetch_usage_samples', return_value=[sample]), \
+        with patch('src.usage_history._fetch_usage_samples', return_value=MeterSamples([sample])), \
              patch('src.usage_history.build_historical_usage_costs', return_value=[cost]):
             result = repair_usage_history({}, data, NOW, force=True)
         assert sample in result['samples']

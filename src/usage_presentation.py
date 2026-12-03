@@ -41,15 +41,18 @@ def add_usage_cost_insights(insight, synced_at, daily_costs, avg_unit_price, sta
         complete_daily_costs = get_complete_daily_costs(daily_costs, synced_at)
         if complete_daily_costs:
             energy_totals = [float(day.get("energy_cost_gbp", 0.0)) for day in complete_daily_costs]
-            totals = [float(day.get("total_cost_gbp", 0.0)) for day in complete_daily_costs]
+            totals = [float(day["total_cost_gbp"]) for day in complete_daily_costs
+                      if day.get("total_cost_gbp") is not None]
             avg_daily_energy_cost = sum(energy_totals) / len(energy_totals)
-            avg_daily_cost = sum(totals) / len(totals)
-            monthly_cost = avg_daily_cost * 30.0
             cost_trend_pct = get_series_trend_pct(totals)
             insight["daily_cost_text"] = f"{format_gbp(avg_daily_energy_cost)}/day"
-            insight["daily_total_cost_text"] = f"{format_gbp(avg_daily_cost)}/day"
+            insight["daily_total_cost_text"] = "—"
             insight["cost_trend_text"] = "—" if cost_trend_pct is None else f"{cost_trend_pct:+.1f}%"
-            insight["monthly_cost_text"] = format_gbp(monthly_cost, decimals=0)
+            insight["monthly_cost_text"] = "—"
+            if totals:
+                avg_daily_cost = sum(totals) / len(totals)
+                insight["daily_total_cost_text"] = f"{format_gbp(avg_daily_cost)}/day"
+                insight["monthly_cost_text"] = format_gbp(avg_daily_cost * 30.0, decimals=0)
             return insight
 
     avg_daily_energy_cost = avg_daily * avg_unit_price
@@ -127,10 +130,11 @@ def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mod
         if (
             not day
             or day.get("missing_rate_count", 0) != 0
+            or day.get(graph_mode) is None
             or not is_complete_usage_day(date, day.get("sample_count", 0))
         ):
             continue
-        points.append(float(day.get(graph_mode, 0.0)))
+        points.append(float(day[graph_mode]))
         dates.append(date)
         daily_data.append(day)
 

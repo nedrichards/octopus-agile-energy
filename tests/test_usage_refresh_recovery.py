@@ -13,13 +13,14 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
         window = SimpleNamespace(
             _closed=False, usage_refresh_in_progress=False, usage_refresh_attempted=True,
             _usage_refresh_retry_after=100, settings=Mock(), _set_usage_refreshing_label=Mock(),
-            _refresh_usage_history_background=Mock(),
+            _refresh_usage_history_background=Mock(), usage_state_stack=Mock(), _set_usage_loading_state=Mock(),
         )
         window.settings.get_string.return_value = "A-EXAMPLE"
         return window
 
     def test_retry_is_throttled_but_not_blocked_for_the_session(self):
         window = self.window()
+        window.usage_state_stack.get_visible_child_name.return_value = "empty"
         with patch("src.ui.main_window.time", Mock(wraps=time, monotonic=Mock(return_value=99))), \
                 patch("src.ui.main_window.threading.Thread") as worker:
             self.assertFalse(MainWindow.refresh_usage_history_background(window))
@@ -30,6 +31,36 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
             self.assertTrue(MainWindow.refresh_usage_history_background(window))
             worker.return_value.start.assert_called_once()
         self.assertEqual(window._usage_refresh_retry_after, 401)
+        window._set_usage_loading_state.assert_called_once_with()
+        window._set_usage_refreshing_label.assert_called_once_with()
+
+    def test_first_refresh_saves_recent_data_before_fetching_archive(self):
+        window = SimpleNamespace(
+            _usage_cache_is_fresh=Mock(return_value=False), _get_usage_cache=Mock(return_value=(None, None)),
+            _build_historical_usage_costs_for_cache=Mock(return_value=[]), usage_cache_manager=Mock(),
+            _update_usage_insights=Mock(), _finish_usage_history_background_refresh=Mock(),
+        )
+        batch = SimpleNamespace(samples=[{"interval_start": "2026-11-30T00:00:00Z", "consumption": 1}],
+                                mpan="example", meter_identity="example")
+
+        def fetch_archive(*_args):
+            window.usage_cache_manager.set.assert_called_once()
+            self.assertFalse(window.usage_cache_manager.set.call_args.args[1]["cost_archive_backfilled"])
+            idle.assert_called_once_with(window._update_usage_insights)
+            return []
+
+        window._fetch_daily_usage_archive_for_cache = fetch_archive
+        with patch("src.ui.main_window.get_api_key", return_value="example"), \
+                patch("src.ui.main_window.get_account_data", return_value={}), \
+                patch("src.ui.main_window.refresh_recent_usage_samples", return_value=(None, batch)), \
+                patch("src.ui.main_window.recheck_dual_register_costs", side_effect=lambda _a, _c, data, *_: data), \
+                patch("src.ui.main_window.repair_usage_history", side_effect=lambda _a, data, **_: data), \
+                patch("src.ui.main_window.GLib.idle_add") as idle:
+            MainWindow._refresh_usage_history_background(window, "A-EXAMPLE")
+
+        self.assertEqual(window.usage_cache_manager.set.call_count, 2)
+        self.assertTrue(window.usage_cache_manager.set.call_args.args[1]["cost_archive_backfilled"])
+        idle.assert_called_with(window._finish_usage_history_background_refresh, True)
 
     def test_manual_refresh_bypasses_retry_delay_but_not_an_active_worker(self):
         window = self.window()

@@ -45,6 +45,16 @@ class AsyncSecretTests(unittest.TestCase):
             clear.call_args.args[3](None, object(), None)
             saved.assert_called_once_with(True)
 
+    def test_save_callback_is_not_retried_on_a_callback_error(self):
+        error = secrets_manager.GLib.Error("Unavailable")
+        saved = Mock(side_effect=error)
+        with patch.object(secrets_manager.Secret, "password_store") as store, \
+                patch.object(secrets_manager.Secret, "password_store_finish", return_value=True):
+            secrets_manager.save_api_key_async("example", saved)
+            with self.assertRaises(secrets_manager.GLib.Error):
+                store.call_args.args[6](None, object(), None)
+            saved.assert_called_once_with(True)
+
 
 if __name__ == "__main__":
     unittest.main()

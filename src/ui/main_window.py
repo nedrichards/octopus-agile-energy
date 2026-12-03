@@ -37,11 +37,11 @@ from ..usage_history import (
     USAGE_CACHE_VERSION,
     build_historical_usage_costs,
     fetch_daily_usage_archive,
-    fetch_recent_usage_samples,
     get_account_data,
     get_usage_archive_refresh_start,
-    get_usage_refresh_start,
     merge_usage_history,
+    recheck_dual_register_costs,
+    refresh_recent_usage_samples,
     repair_usage_history,
 )
 from ..usage_insights import build_usage_dashboard_data
@@ -507,7 +507,11 @@ class MainWindow(Adw.ApplicationWindow):
         if self.preferences_window._closed:
             self.preferences_window._set_auto_detect_button_state(True)
             self.preferences_window._set_auto_detect_status("")
-        self.preferences_window._closed = False
+            self.preferences_window._closed = False
+            self.preferences_window.when_credentials_saved(
+                lambda _saved: self.preferences_window.load_tariffs_and_regions()
+                if not self.preferences_window._closed else None
+            )
         self.preferences_window.present(self)
 
     def on_setup_action(self, action, param):
@@ -571,6 +575,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_setup_complete(self):
         self.usage_refresh_attempted = False
+        self._update_usage_insights()
         self.refresh_usage_history_background(force=True)
         self.refresh_price(force=True)
 
@@ -599,7 +604,10 @@ class MainWindow(Adw.ApplicationWindow):
     def on_usage_account_changed(self, _settings, _key):
         self.usage_refresh_attempted = False
         self._usage_refresh_retry_after = 0
-        if not self.preferences_window or not self.preferences_window.is_visible():
+        if not (
+            (self.preferences_window and self.preferences_window.is_visible())
+            or (self.setup_window and self.setup_window.is_visible())
+        ):
             self._update_usage_insights()
             self.refresh_usage_history_background()
 
@@ -2633,6 +2641,8 @@ class MainWindow(Adw.ApplicationWindow):
                 self._usage_insights_input_signature = result["signature"]
                 self._set_usage_content_state()
                 self._set_usage_updated_label(result["synced_at"])
+                if self.usage_refresh_in_progress:
+                    self._set_usage_refreshing_label()
                 self._finish_usage_dashboard_analysis(
                     generation, result["signature"], result["insight"],
                     result["daily_costs"], result["synced_at"],
@@ -2892,8 +2902,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_refresh_in_progress = True
         self.usage_refresh_attempted = True
         self._usage_refresh_retry_after = time.monotonic() + USAGE_RETRY_INTERVAL_SECONDS
-        if force:
-            self._set_usage_refreshing_label()
+        if self.usage_state_stack.get_visible_child_name() == "empty":
+            self._set_usage_loading_state()
+        self._set_usage_refreshing_label()
         thread = threading.Thread(
             target=self._refresh_usage_history_background,
             args=(account_number, force), daemon=True,
@@ -2910,6 +2921,7 @@ class MainWindow(Adw.ApplicationWindow):
             or "daily_costs" not in cached_data
             or cached_data.get("cache_version") != USAGE_CACHE_VERSION
             or not isinstance(cached_data.get("daily_usage_archive"), list)
+            or not cached_data.get("cost_archive_backfilled")
             or cached_data.get("price_band_version") != PRICE_BAND_VERSION
             or not cache_mtime
         ):
@@ -2934,31 +2946,38 @@ class MainWindow(Adw.ApplicationWindow):
             cached_data, _cache_mtime = self._get_usage_cache(f"octopus_usage_{account_number}")
             account_data = get_account_data(account_number)
             refresh_started_at = datetime.now(UTC)
-            refresh_start = get_usage_refresh_start(cached_data, refresh_started_at)
-            fresh_samples = fetch_recent_usage_samples(
-                account_data,
-                period_from=refresh_start,
-                now=refresh_started_at,
-            )
-            if fresh_samples:
-                fresh_daily_costs = self._build_historical_usage_costs_for_cache(account_data, fresh_samples)
+            cached_data, batch = refresh_recent_usage_samples(account_data, cached_data, refresh_started_at)
+            if batch.samples:
+                fresh_daily_costs = self._build_historical_usage_costs_for_cache(account_data, batch.samples, batch.mpan)
+                cache_key = f"octopus_usage_{account_number}"
+                if not cached_data:
+                    recent_data = merge_usage_history(
+                        None, batch.samples, fresh_daily_costs,
+                        now=refresh_started_at, meter_identity=batch.meter_identity,
+                    )
+                    self.usage_cache_manager.set(cache_key, recent_data)
+                    GLib.idle_add(self._update_usage_insights)
                 fresh_daily_archive = self._fetch_daily_usage_archive_for_cache(
                     account_data,
                     cached_data,
                     refresh_started_at,
+                    batch.meter_identity,
                 )
                 refreshed_data = merge_usage_history(
                     cached_data,
-                    fresh_samples,
+                    batch.samples,
                     fresh_daily_costs,
                     now=datetime.now(UTC),
                     fresh_daily_archive=fresh_daily_archive,
+                    meter_identity=batch.meter_identity,
                 )
                 try:
+                    refreshed_data = recheck_dual_register_costs(
+                        account_data, cached_data, refreshed_data, batch.mpan, refresh_started_at,
+                    )
                     refreshed_data = repair_usage_history(account_data, refreshed_data, force=force)
                 except (OctopusApiError, requests.exceptions.RequestException) as exc:
                     logger.debug("Usage gap recheck failed: %s", type(exc).__name__)
-                cache_key = f"octopus_usage_{account_number}"
                 self.usage_cache_manager.set(cache_key, refreshed_data)
                 GLib.idle_add(self._finish_usage_history_background_refresh, True)
             else:
@@ -2973,9 +2992,9 @@ class MainWindow(Adw.ApplicationWindow):
             logger.debug("Unexpected background usage refresh error: %s", type(exc).__name__)
             GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
 
-    def _build_historical_usage_costs_for_cache(self, account_data, usage_samples):
+    def _build_historical_usage_costs_for_cache(self, account_data, usage_samples, mpan):
         try:
-            return build_historical_usage_costs(account_data, usage_samples)
+            return build_historical_usage_costs(account_data, usage_samples, mpan=mpan)
         except OctopusApiError as exc:
             logger.debug("Historical usage cost refresh failed: %s", type(exc).__name__)
         except requests.exceptions.RequestException as exc:
@@ -2984,12 +3003,13 @@ class MainWindow(Adw.ApplicationWindow):
             logger.debug("Unexpected historical usage cost error: %s", type(exc).__name__)
         return None
 
-    def _fetch_daily_usage_archive_for_cache(self, account_data, cached_data, now):
+    def _fetch_daily_usage_archive_for_cache(self, account_data, cached_data, now, meter_identity):
         try:
             return fetch_daily_usage_archive(
                 account_data,
                 period_from=get_usage_archive_refresh_start(cached_data, now),
                 now=now,
+                meter_identity=meter_identity,
             )
         except OctopusApiError as exc:
             logger.debug("Seasonal usage refresh failed: %s", type(exc).__name__)
@@ -3003,14 +3023,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_refresh_in_progress = False
         if self._closed:
             return False
-        if self._refresh_button_waiting_for_usage:
-            self._set_usage_updated_label(self._usage_synced_at)
-            if failed:
-                self.toast_overlay.add_toast(Adw.Toast.new(
-                    "Usage could not refresh. Your last saved history is still available."
-                    if self._usage_dashboard_insight is not None
-                    else "Usage could not refresh. Check your connection and account access, then try again."
-                ))
+        self._set_usage_updated_label(self._usage_synced_at)
+        if self._refresh_button_waiting_for_usage and failed:
+            self.toast_overlay.add_toast(Adw.Toast.new(
+                "Usage could not refresh. Your last saved history is still available."
+                if self._usage_dashboard_insight is not None
+                else "Usage could not refresh. Check your connection and account access, then try again."
+            ))
         if updated or self.main_view_stack.get_visible_child_name() == "usage":
             self._update_usage_insights()
         if self._refresh_button_waiting_for_usage:
