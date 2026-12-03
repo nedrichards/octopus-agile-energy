@@ -59,6 +59,14 @@ class OctopusAgileApp(Adw.Application):
             "Show a workspace without changing the saved selection",
             "prices|plan|usage",
         )
+        self.add_main_option(
+            "preferences",
+            0,
+            GLib.OptionFlags.NONE,
+            GLib.OptionArg.NONE,
+            "Open Preferences",
+            None,
+        )
         self.connect("activate", self.on_activate)
         self.connect("command-line", self.on_command_line)
 
@@ -69,15 +77,17 @@ class OctopusAgileApp(Adw.Application):
     def on_command_line(self, _app, command_line):
         options = command_line.get_options_dict()
         option_value = options.lookup_value("tab", GLib.VariantType.new("s"))
-        requested_view = option_value.get_string() if option_value else None
-        if requested_view and not self._validate_requested_main_view(requested_view):
-            command_line.printerr(
+        requested_view = option_value.get_string() if option_value is not None else None
+        if requested_view is not None and not self._validate_requested_main_view(requested_view):
+            command_line.printerr_literal(
                 "--tab must be one of: prices, plan, usage\n"
             )
             return 2
 
         self._requested_main_view = requested_view
         self.activate()
+        if options.contains("preferences"):
+            self.activate_action("preferences", None)
         return 0
 
     def on_activate(self, app):
@@ -120,8 +130,8 @@ def main(*args):
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
 
-    return app.run()
+    return app.run(sys.argv)
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

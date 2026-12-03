@@ -12,4 +12,4 @@ Actions=Preferences;
 
 [Desktop Action Preferences]
 Name=Preferences
-Exec=@APP_EXEC@ --gapplication-service app.preferences
+Exec=@APP_EXEC@ --preferences

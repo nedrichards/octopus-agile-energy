@@ -3,7 +3,9 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+from gi.repository import GLib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -21,6 +23,35 @@ class ApplicationActivationTests(unittest.TestCase):
         self.assertEqual(LAUNCHABLE_MAIN_VIEWS, {"prices", "plan", "usage"})
         self.assertEqual(OctopusAgileApp._validate_requested_main_view("usage"), "usage")
         self.assertIsNone(OctopusAgileApp._validate_requested_main_view("invalid"))
+
+    @staticmethod
+    def build_command_line(**options):
+        command_line = Mock()
+        command_line.get_options_dict.return_value = GLib.VariantDict.new(GLib.Variant("a{sv}", options))
+        return command_line
+
+    def test_rejects_unknown_and_empty_tabs_without_activating(self):
+        for tab in ("invalid", ""):
+            with self.subTest(tab=tab):
+                application = SimpleNamespace(
+                    _validate_requested_main_view=OctopusAgileApp._validate_requested_main_view,
+                    activate=Mock(),
+                )
+                command_line = self.build_command_line(tab=GLib.Variant("s", tab))
+
+                self.assertEqual(OctopusAgileApp.on_command_line(application, application, command_line), 2)
+                command_line.printerr_literal.assert_called_once_with("--tab must be one of: prices, plan, usage\n")
+                application.activate.assert_not_called()
+
+    def test_opens_preferences_after_main_window_activation(self):
+        application = Mock()
+        command_line = self.build_command_line(preferences=GLib.Variant("b", True))
+
+        self.assertEqual(OctopusAgileApp.on_command_line(application, application, command_line), 0)
+        self.assertEqual(application.method_calls, [
+            call.activate(),
+            call.activate_action("preferences", None),
+        ])
 
     def test_reuses_active_window(self):
         window = Mock()

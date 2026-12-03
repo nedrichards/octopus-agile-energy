@@ -15,10 +15,18 @@ def smoke(resource_path):
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gio, GLib
+    from gi.repository import Adw, Gio, GLib, Gtk
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from src.ui.main_window import MainWindow
+    from src.ui.preferences_window import PreferencesDialog
+    from src.ui.setup_window import SetupWindow
+
+    invalid_tab = subprocess.run(
+        [sys.executable, "-m", "src.main", "--tab=invalid"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=5, check=False,
+    )
+    assert invalid_tab.returncode == 2 and "--tab must be" in invalid_tab.stderr, invalid_tab
 
     Gio.Resource.load(str(resource_path))._register()
     settings = Gio.Settings.new("com.nedrichards.octopusagile")
@@ -52,6 +60,71 @@ def smoke(resource_path):
             print("GTK startup and all three workspaces passed at narrow and wide sizes")
         finally:
             window.destroy()
+
+    with patch.object(PreferencesDialog, "load_tariffs_and_regions"), \
+            patch("src.ui.preferences_window.get_api_key_async"):
+        preferences = PreferencesDialog(settings=settings)
+    settings.set_string("selected-region-code", "_A")
+    region_index = preferences.all_regions.index(preferences.REGION_CODE_TO_NAME["_A"])
+    preferences.region_row.set_selected(region_index)
+    preferences.tariff_row.set_model(Gtk.StringList.new(["Old first", "Old second"]))
+    preferences.tariff_row.set_selected(1)
+    preferences.region_to_tariffs = {
+        "_A": [
+            {"full_name": "First tariff", "code": "E-1R-AGILE-FIRST-A"},
+            {"full_name": "Saved tariff", "code": "E-1R-AGILE-SAVED-A"},
+        ],
+    }
+    settings.set_string("selected-tariff-code", "E-1R-AGILE-SAVED-A")
+    preferences._update_tariff_dropdown_for_region()
+    assert preferences.tariff_row.get_selected() == 1
+    assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-SAVED-A"
+    assert not errors, errors
+    print("GTK Preferences preserves the selected tariff when replacing its model")
+
+    catalogue = {
+        "_A": [{"full_name": "Current tariff", "code": "E-1R-AGILE-CURRENT-A"}],
+        "_B": [{"full_name": "Current tariff", "code": "E-1R-AGILE-CURRENT-B"}],
+    }
+    settings.set_string("selected-tariff-code", "E-1R-AGILE-HISTORIC-A")
+    preferences._apply_tariff_data(catalogue, preferences._load_generation)
+    assert preferences.tariff_row.get_selected() == 1
+    assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-HISTORIC-A"
+    with patch.object(preferences, "load_tariffs_and_regions"):
+        preferences._apply_auto_detected_tariff("E-1R-AGILE-ACCOUNT-A", "_A", "AGILE")
+    preferences._apply_tariff_data(catalogue, preferences._load_generation)
+    assert preferences.tariff_row.get_selected() == 1
+    assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-ACCOUNT-A"
+    preferences.tariff_row.set_selected(0)
+    assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-CURRENT-A"
+    preferences.tariff_row.set_selected(1)
+    preferences.region_row.set_selected(preferences.all_regions.index(preferences.REGION_CODE_TO_NAME["_B"]))
+    assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-CURRENT-B"
+    preferences.region_row.set_selected(preferences.all_regions.index(preferences.REGION_CODE_TO_NAME["_C"]))
+    assert settings.get_string("selected-tariff-code") == ""
+
+    settings.set_string("selected-region-code", "")
+    settings.set_string("selected-tariff-code", "E-1R-AGILE-HISTORIC-B")
+    with patch.object(SetupWindow, "load_tariffs_and_regions"), patch("src.ui.setup_window.get_api_key_async"):
+        setup = SetupWindow(settings=settings, parent=None)
+        try:
+            setup._apply_tariff_data(catalogue, setup._load_generation)
+            assert setup.tariff_row.get_selected() == 1
+            assert settings.get_string("selected-region-code") == "_B"
+            assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-HISTORIC-B"
+            setup.tariff_row.set_selected(0)
+            assert settings.get_string("selected-tariff-code") == "E-1R-AGILE-CURRENT-B"
+            setup.tariff_row.set_selected(1)
+            setup.tariff_type_row.set_selected(setup.TARIFF_TYPES.index("Go"))
+            setup._apply_tariff_data(
+                {"_B": [{"full_name": "Go tariff", "code": "E-1R-GO-CURRENT-B"}]}, setup._load_generation,
+            )
+            assert settings.get_string("selected-tariff-type") == "GO"
+            assert settings.get_string("selected-tariff-code") == "E-1R-GO-CURRENT-B"
+        finally:
+            setup.destroy()
+    assert not errors, errors
+    print("GTK Preferences and Setup preserve historic tariffs and accept deliberate changes")
 
 
 def main():
