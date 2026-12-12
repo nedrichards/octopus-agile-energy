@@ -117,7 +117,7 @@ class FindCheapestPresentationTests(unittest.TestCase):
             )
         )
 
-    def test_timer_detail_shows_savings_from_a_partly_overlapping_half_hour(self):
+    def test_timer_and_immediate_start_agree_on_weighted_price(self):
         day_start = datetime(2025, 5, 25, 0, 0, tzinfo=UTC)
         now = day_start.replace(minute=15)
         prices = historical_agile_prices(day_start, [40, 40, 0])
@@ -128,7 +128,8 @@ class FindCheapestPresentationTests(unittest.TestCase):
             cheapest_slot, timer_slot, None, duration_hours=1, now=now,
         )
 
-        self.assertEqual(presentation["start_timer_detail"], "01:15-02:15 · £0.30/kWh · -10p/kWh")
+        self.assertEqual(presentation["best_window_text"], "Now · 01:15-02:15")
+        self.assertEqual(presentation["start_timer_detail"], "01:15-02:15 · £0.30/kWh")
 
     def test_uses_missing_timer_copy_when_cheapest_slot_exists_without_timer_data(self):
         now = datetime(2025, 5, 25, 10, 17, tzinfo=UTC)

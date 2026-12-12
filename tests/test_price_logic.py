@@ -139,7 +139,7 @@ class PriceLogicTests(unittest.TestCase):
         self.assertEqual(slot['end'], now + timedelta(hours=3))
         self.assertAlmostEqual(slot['average_price_gbp'], 0.03)
 
-    def test_find_cheapest_slot_uses_current_active_half_hour_slot_boundary(self):
+    def test_find_cheapest_slot_weights_both_partial_half_hours(self):
         slot_start = datetime(2026, 3, 21, 2, 30, tzinfo=UTC)
         now = datetime(2026, 3, 21, 2, 32, tzinfo=UTC)
         prices = []
@@ -156,9 +156,9 @@ class PriceLogicTests(unittest.TestCase):
 
         self.assertSlot(
             slot,
-            datetime(2026, 3, 21, 2, 30, tzinfo=UTC),
-            datetime(2026, 3, 21, 6, 0, tzinfo=UTC),
-            0.01,
+            now,
+            now + timedelta(hours=3.5),
+            (208 * 0.01 + 2 * 0.50) / 210,
         )
 
     def test_find_cheapest_slot_returns_exact_window_when_duration_fills_search_window(self):
@@ -242,9 +242,9 @@ class PriceLogicTests(unittest.TestCase):
 
         self.assertSlot(
             slot,
-            datetime(2025, 5, 25, 13, 30, tzinfo=UTC),
-            datetime(2025, 5, 25, 14, 30, tzinfo=UTC),
-            -0.0691425,
+            now,
+            now + timedelta(hours=1),
+            sum(prices[i]["price_gbp"] * minutes for i, minutes in [(27, 13), (28, 30), (29, 17)]) / 60,
         )
 
     def test_find_cheapest_slot_skips_missing_half_hour_api_gap(self):

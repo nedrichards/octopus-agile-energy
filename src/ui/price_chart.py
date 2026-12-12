@@ -28,6 +28,7 @@ from ..price_chart_presentation import (
 )
 from ..price_formatting import format_gbp, format_unit_price_gbp
 from ..time_formatting import format_uk_time, format_uk_time_window
+from ..uk_time import UK_TIMEZONE
 from ..utils import weak_callback
 from .adaptive_layout import (
     get_chart_content_width,
@@ -172,6 +173,10 @@ class PriceChartWidget(Gtk.Overlay):
         self.prices = prices
         self.current_price_index = current_index
         current_times = [price['valid_from'] for price in self.prices]
+        self._offsets = [int((value - current_times[0]).total_seconds() / 1800) for value in current_times]
+        self._index_by_offset = {offset: index for index, offset in enumerate(self._offsets)}
+        self._span = self._offsets[-1] + 1 if current_times else 0
+        self._gradient = None
         self._prices_gbp = [price['price_gbp'] for price in self.prices]
         if self._prices_gbp:
             self._min_price_index = self._prices_gbp.index(min(self._prices_gbp))
@@ -229,7 +234,7 @@ class PriceChartWidget(Gtk.Overlay):
         if chart_width <= 0:
             return None
 
-        return self.margin_left + (index * chart_width) / len(self.prices)
+        return self.margin_left + self._offsets[index] * chart_width / self._span
 
     def _on_destroy(self, *_args):
         if self.animation_callback_id:
@@ -324,7 +329,8 @@ class PriceChartWidget(Gtk.Overlay):
     def _build_accessible_slot_summary(self, index):
         min_index, max_index = self._get_extreme_indices()
         price_data = self.prices[index]
-        time_range = format_uk_time_window(
+        date = price_data["valid_from"].astimezone(UK_TIMEZONE).strftime("%a %d %b")
+        time_range = date + " " + format_uk_time_window(
             price_data['valid_from'],
             price_data['valid_to'],
             separator=" to ",
@@ -395,6 +401,8 @@ class PriceChartWidget(Gtk.Overlay):
 
     def _schedule_animation(self):
         if not self._animations_enabled():
+            self.slot_energies = [0.0] * len(self.prices)
+            self._active_energy_indices.clear()
             self._queue_interaction_draw()
             return
 
@@ -405,6 +413,10 @@ class PriceChartWidget(Gtk.Overlay):
         self.animation_callback_id = self.add_tick_callback(self._animation_tick)
 
     def _animation_tick(self, _widget, frame_clock):
+        if not self._animations_enabled():
+            self.animation_callback_id = None
+            self._schedule_animation()
+            return False
         self._ensure_slot_energies()
         keep_animating = False
         frame_time = frame_clock.get_frame_time()
@@ -438,7 +450,7 @@ class PriceChartWidget(Gtk.Overlay):
             if target > energy:
                 energy += (target - energy) * rise_factor
             else:
-                energy *= decay_factor
+                energy = target + (energy - target) * decay_factor
 
             if abs(target - energy) > 0.01:
                 keep_animating = True
@@ -524,6 +536,12 @@ class PriceChartWidget(Gtk.Overlay):
         else:
             return False
 
+        if self.horizontal_adjustment is not None:
+            left = self.get_bar_start_x(self.selected_index)
+            if left is None:
+                return True
+            width = (self.get_width() - self.margin_left - self.margin_right) / self._span
+            self.horizontal_adjustment.clamp_page(left - 4, left + width + 4)
         return True
 
     def on_motion(self, controller, x, y):
@@ -541,11 +559,13 @@ class PriceChartWidget(Gtk.Overlay):
             return
 
         chart_x = x - self.margin_left
-        bar_width = chart_width / len(self.prices)
-        new_hovered_index = int(chart_x / bar_width)
+        bar_width = chart_width / self._span
+        new_hovered_index = self._index_by_offset.get(int(chart_x / bar_width), -1)
 
         if 0 <= new_hovered_index < len(self.prices):
             self._set_hovered_index(new_hovered_index)
+        else:
+            self.on_leave(controller)
 
     def on_leave(self, controller):
         """
@@ -570,8 +590,8 @@ class PriceChartWidget(Gtk.Overlay):
             return
 
         chart_x = x - self.margin_left
-        bar_width = chart_width / len(self.prices)
-        clicked_index = int(chart_x / bar_width)
+        bar_width = chart_width / self._span
+        clicked_index = self._index_by_offset.get(int(chart_x / bar_width), -1)
 
         if 0 <= clicked_index < len(self.prices):
             self._select_index(clicked_index)
@@ -589,10 +609,20 @@ class PriceChartWidget(Gtk.Overlay):
         display_min_price, display_max_price = self._axis_bounds
         price_range = display_max_price - display_min_price
         chart_zero_y = self.margin_top + chart_height * (display_max_price / price_range)
-        highlight_x_start = None
-        highlight_x_end = None
-        comparison_x_start = None
-        comparison_x_end = None
+        slot_width = chart_width / self._span
+        origin = self.prices[0]["valid_from"]
+
+        def range_bounds(start, end):
+            if not start or not end:
+                return None, None
+            left = max(0, (start - origin).total_seconds() / 1800)
+            right = min(self._span, (end - origin).total_seconds() / 1800)
+            if right <= left:
+                return None, None
+            return self.margin_left + left * slot_width, self.margin_left + right * slot_width
+
+        highlight_x_start, highlight_x_end = range_bounds(self.highlight_start_time, self.highlight_end_time)
+        comparison_x_start, comparison_x_end = range_bounds(self.comparison_start_time, self.comparison_end_time)
         points = []
         slot_bounds = []
         min_index = self._min_price_index
@@ -600,46 +630,12 @@ class PriceChartWidget(Gtk.Overlay):
 
         for i, price_data in enumerate(self.prices):
             price = price_data['price_gbp']
-            bar_x_start = self.margin_left + (i * chart_width) / len(self.prices)
-            bar_x_end = self.margin_left + ((i + 1) * chart_width) / len(self.prices)
-            bar_width = bar_x_end - bar_x_start
+            bar_x_start = self.margin_left + self._offsets[i] * slot_width
+            bar_width = slot_width
             point_x = bar_x_start + bar_width / 2
             point_y = chart_zero_y - (price / price_range) * chart_height
             points.append((point_x, point_y))
             slot_bounds.append((bar_x_start, bar_x_start + bar_width - 1))
-
-            # Highlight the best slot
-            if (
-                self.highlight_start_time
-                and self.highlight_end_time
-                and self.highlight_start_time <= price_data['valid_from'] < self.highlight_end_time
-            ):
-                highlight_x_start = (
-                    bar_x_start
-                    if highlight_x_start is None
-                    else min(highlight_x_start, bar_x_start)
-                )
-                highlight_x_end = (
-                    bar_x_start + bar_width - 1
-                    if highlight_x_end is None
-                    else max(highlight_x_end, bar_x_start + bar_width - 1)
-                )
-
-            if (
-                self.comparison_start_time
-                and self.comparison_end_time
-                and self.comparison_start_time <= price_data['valid_from'] < self.comparison_end_time
-            ):
-                comparison_x_start = (
-                    bar_x_start
-                    if comparison_x_start is None
-                    else min(comparison_x_start, bar_x_start)
-                )
-                comparison_x_end = (
-                    bar_x_start + bar_width - 1
-                    if comparison_x_end is None
-                    else max(comparison_x_end, bar_x_start + bar_width - 1)
-                )
 
         day_transitions = [
             (slot_bounds[index][0], label)
@@ -756,16 +752,12 @@ class PriceChartWidget(Gtk.Overlay):
 
             cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.18)
             cr.set_line_width(4.6 if not self.compact else 4.0)
-            cr.move_to(points[0][0], points[0][1])
-            for point_x, point_y in points[1:]:
-                cr.line_to(point_x, point_y)
+            self._trace_segments(cr, points, chart_width)
             cr.stroke()
 
             cr.set_line_width(2.6 if not self.compact else 2.25)
             cr.set_source(price_source)
-            cr.move_to(*points[0])
-            for point in points[1:]:
-                cr.line_to(*point)
+            self._trace_segments(cr, points, chart_width)
             cr.stroke()
 
             cr.restore()
@@ -808,7 +800,7 @@ class PriceChartWidget(Gtk.Overlay):
                 time_str = format_uk_time(self.prices[i]['valid_from'])
                 time_layout = self._create_text_layout(time_str, scale=time_label_scale)
                 time_width, time_height = self._layout_size(time_layout)
-                bar_x_center = self.margin_left + ((i + 0.5) * chart_width) / len(self.prices)
+                bar_x_center = self.margin_left + ((self._offsets[i] + 0.5) * chart_width) / self._span
                 text_x = round(bar_x_center - time_width / 2)
                 text_y = height - time_height - 4
                 self._draw_layout(cr, time_layout, text_x, text_y)
@@ -1004,16 +996,23 @@ class PriceChartWidget(Gtk.Overlay):
         cr.fill()
         cr.restore()
 
+    def _trace_segments(self, cr, points, chart_width, zero_y=None):
+        half = chart_width / self._span / 2
+        for i, (x, y) in enumerate(points):
+            if self._offsets[i] - 1 not in self._index_by_offset:
+                segment_left = x - half
+                cr.move_to(segment_left, y)
+            cr.line_to(x, y)
+            if self._offsets[i] + 1 not in self._index_by_offset:
+                cr.line_to(x + half, y)
+                if zero_y is not None:
+                    cr.line_to(x + half, zero_y)
+                    cr.line_to(segment_left, zero_y)
+                    cr.close_path()
+
     def _draw_price_area_fill(self, cr, price_source, alpha, points, zero_y, chart_width):
         cr.save()
-        cr.move_to(self.margin_left, points[0][1])
-        for point in points:
-            cr.line_to(*point)
-        right_x = self.margin_left + chart_width
-        cr.line_to(right_x, points[-1][1])
-        cr.line_to(right_x, zero_y)
-        cr.line_to(self.margin_left, zero_y)
-        cr.close_path()
+        self._trace_segments(cr, points, chart_width, zero_y)
         cr.clip()
         self._paint_price_area(cr, price_source, alpha, zero_y)
         cr.restore()
@@ -1056,12 +1055,12 @@ class PriceChartWidget(Gtk.Overlay):
     def _interpolated_slot_edge_y(self, points, index, edge):
         _x, current_y = points[index]
         if edge == "left":
-            if index == 0:
+            if self._offsets[index] - 1 not in self._index_by_offset:
                 return current_y
             _previous_x, previous_y = points[index - 1]
             return (previous_y + current_y) / 2
 
-        if index >= len(points) - 1:
+        if self._offsets[index] + 1 not in self._index_by_offset:
             return current_y
         _next_x, next_y = points[index + 1]
         return (current_y + next_y) / 2
@@ -1082,10 +1081,17 @@ class PriceChartWidget(Gtk.Overlay):
         return price_colors[get_price_band(price)]
 
     def _get_price_source(self, price_colors, chart_width):
+        key = (self.margin_left, chart_width, price_colors)
+        if self._gradient and self._gradient[0] == key:
+            return self._gradient[1]
         source = cairo.LinearGradient(self.margin_left, 0, self.margin_left + chart_width, 0)
-        slot_colors = [self._get_price_color(price_colors, price['price_gbp']) for price in self.prices]
-        for offset, color in get_slot_color_stops(slot_colors, chart_width / len(self.prices)):
+        slot_colors = []
+        for offset, price in zip(self._offsets, self.prices, strict=True):
+            color = self._get_price_color(price_colors, price["price_gbp"])
+            slot_colors.extend([color] * (offset + 1 - len(slot_colors)))
+        for offset, color in get_slot_color_stops(slot_colors, chart_width / self._span):
             source.add_color_stop_rgb(offset, *color)
+        self._gradient = key, source
         return source
 
     def _draw_feature_blob(self, cr, price_colors, x, y, price, active=False, radius=5.8):
@@ -1119,7 +1125,8 @@ class PriceChartWidget(Gtk.Overlay):
         width,
     ):
         price_data = self.prices[index]
-        time_range = format_uk_time_window(
+        date = price_data["valid_from"].astimezone(UK_TIMEZONE).strftime("%a %d %b")
+        time_range = date + " " + format_uk_time_window(
             price_data['valid_from'],
             price_data['valid_to'],
             separator=" - ",
@@ -1223,9 +1230,9 @@ class PriceChartWidget(Gtk.Overlay):
         in_comparison = False
         valid_from = self.prices[index]['valid_from']
         if self.highlight_start_time and self.highlight_end_time:
-            in_highlight = self.highlight_start_time <= valid_from < self.highlight_end_time
+            in_highlight = self.highlight_start_time < self.prices[index]["valid_to"] and valid_from < self.highlight_end_time
         if self.comparison_start_time and self.comparison_end_time:
-            in_comparison = self.comparison_start_time <= valid_from < self.comparison_end_time
+            in_comparison = self.comparison_start_time < self.prices[index]["valid_to"] and valid_from < self.comparison_end_time
 
         if index == self.current_price_index:
             if in_highlight:

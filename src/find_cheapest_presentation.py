@@ -1,9 +1,11 @@
 try:
     from .price_formatting import format_unit_price_gbp
     from .time_formatting import format_time_from_now, format_uk_time_window
+    from .uk_time import UK_TIMEZONE
 except ImportError:
     from price_formatting import format_unit_price_gbp
     from time_formatting import format_time_from_now, format_uk_time_window
+    from uk_time import UK_TIMEZONE
 
 MISSING_TIMER_DETAIL = "Not enough price data"
 MISSING_TIMER_TEXT = "—"
@@ -27,23 +29,23 @@ def build_find_cheapest_presentation(
         "highlight_start": best_start,
         "highlight_end": best_end,
         "highlight_label": f"Best {format_duration(duration_hours)}",
-        "best_window_text": format_time_window(best_start, best_end),
+        "best_window_text": format_time_window(best_start, best_end, now, show_now=True),
         "average_price_text": format_unit_price_gbp(best_average_price),
         "start_timer_text": _format_timer_relative_start(start_timer_slot, now),
         "finish_timer_text": _format_timer_relative_finish(finish_timer_slot, now),
-        "start_timer_detail": format_timer_slot_detail(start_timer_slot, best_average_price),
-        "finish_timer_detail": format_timer_slot_detail(finish_timer_slot, best_average_price),
+        "start_timer_detail": format_timer_slot_detail(start_timer_slot, best_average_price, now),
+        "finish_timer_detail": format_timer_slot_detail(finish_timer_slot, best_average_price, now),
     }
 
 
-def build_fixed_start_presentation(slot, best_average_price):
+def build_fixed_start_presentation(slot, best_average_price, now=None):
     if not slot:
         return None
 
     return {
         "highlight_start": slot['start'],
         "highlight_end": slot['end'],
-        "window_text": format_time_window(slot['start'], slot['end']),
+        "window_text": format_time_window(slot['start'], slot['end'], now),
         "average_price_text": format_unit_price_gbp(slot['average_price_gbp']),
         "comparison_text": format_price_comparison(
             slot['average_price_gbp'],
@@ -52,8 +54,17 @@ def build_fixed_start_presentation(slot, best_average_price):
     }
 
 
-def format_time_window(start_time, end_time):
-    return format_uk_time_window(start_time, end_time)
+def format_time_window(start_time, end_time, now=None, *, show_now=False):
+    text = format_uk_time_window(start_time, end_time)
+    if now is None:
+        return text
+    start_day = start_time.astimezone(UK_TIMEZONE).date()
+    end_day = end_time.astimezone(UK_TIMEZONE).date()
+    if end_day != start_day:
+        text += f" ({end_day:%a %d %b} finish)"
+    if start_day != now.astimezone(UK_TIMEZONE).date():
+        return f"{start_day:%a %d %b} · {text}"
+    return f"Now · {text}" if show_now and start_time == now else text
 
 
 def format_duration(duration_hours):
@@ -64,11 +75,11 @@ def format_duration(duration_hours):
     return f"{hours}h {minutes}m"
 
 
-def format_timer_slot_detail(slot, best_average_price):
+def format_timer_slot_detail(slot, best_average_price, now=None):
     if not slot:
         return MISSING_TIMER_DETAIL
 
-    detail = f"{format_time_window(slot['start'], slot['end'])} · {format_unit_price_gbp(slot['average_price_gbp'])}"
+    detail = f"{format_time_window(slot['start'], slot['end'], now)} · {format_unit_price_gbp(slot['average_price_gbp'])}"
     price_delta = format_price_delta(slot['average_price_gbp'], best_average_price)
     if price_delta:
         detail = f"{detail} · {price_delta}"

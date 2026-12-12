@@ -1,16 +1,22 @@
+import re
 from bisect import bisect_right
 from datetime import UTC, datetime, time, timedelta
-from itertools import pairwise
-
-try:
-    from .uk_time import UK_TIMEZONE
-except ImportError:
-    from uk_time import UK_TIMEZONE
+from math import isclose, isfinite
 
 
 def extract_product_code(selected_tariff_code):
     parts = selected_tariff_code.split('-')
     return '-'.join(parts[2:-1])
+
+
+def ordered_prices(prices):
+    if isinstance(prices, _OrderedPrices):
+        return prices
+    return _OrderedPrices(sorted(prices, key=lambda price: price["valid_from"]))
+
+
+class _OrderedPrices(tuple):
+    """An immutable sorted snapshot shared by all comparisons in one Plan calculation."""
 
 
 def find_cheapest_slot(
@@ -20,44 +26,34 @@ def find_cheapest_slot(
     start_within_hours,
     whole_hour_starts_only=False,
 ):
-    num_slots = round(duration_hours * 2)
-    cutoff = now + timedelta(hours=start_within_hours)
-    sorted_prices = sorted(prices, key=lambda price: price['valid_from'])
-    prices_to_search = [p for p in sorted_prices if now < p['valid_to'] and p['valid_from'] < cutoff]
-
-    if len(prices_to_search) < num_slots:
-        return None
-
-    best_window = None
-    best_total_price = float('inf')
-
-    for i in range(len(prices_to_search) - num_slots + 1):
-        window = prices_to_search[i:i + num_slots]
-        if whole_hour_starts_only and window[0]['valid_from'].astimezone(UK_TIMEZONE).minute != 0:
+    now = now.astimezone(UTC)
+    duration = timedelta(hours=duration_hours)
+    latest = now + timedelta(hours=start_within_hours) - duration
+    ordered = ordered_prices(prices)
+    # Compare an immediate run with future tariff boundaries. The first
+    # and last partial intervals are charged for their actual elapsed time.
+    starts = [now, *(p["valid_from"] for p in ordered if now < p["valid_from"] <= latest)]
+    best = None
+    for start in starts:
+        if start > latest:
+            break
+        if whole_hour_starts_only and (start.minute or start.second or start.microsecond):
             continue
-        if window[-1]['valid_to'] > cutoff or not _has_contiguous_price_coverage(window):
+        average = _calculate_weighted_average_price(ordered, start, start + duration)
+        if average is None:
             continue
-
-        total_price = sum(p['price_gbp'] for p in window)
-        if total_price < best_total_price:
-            best_total_price = total_price
-            best_window = window
-
-    if not best_window:
-        return None
-
-    return {
-        'start': best_window[0]['valid_from'],
-        'end': best_window[-1]['valid_to'],
-        'average_price_gbp': best_total_price / num_slots,
-    }
+        if best is None or (average < best["average_price_gbp"] and not isclose(
+            average, best["average_price_gbp"], abs_tol=1e-12, rel_tol=0
+        )):
+            best = {"start": start, "end": start + duration, "average_price_gbp": average}
+    return best
 
 
 def find_cheapest_timer_slot(prices, now, duration_hours, start_within_hours, timer_mode):
-    now = now.replace(second=0, microsecond=0)
+    now = now.astimezone(UTC)
     duration = timedelta(hours=duration_hours)
     cutoff = now + timedelta(hours=start_within_hours)
-    sorted_prices = sorted(prices, key=lambda price: price['valid_from'])
+    sorted_prices = ordered_prices(prices)
 
     best_slot = None
     best_average_price = float('inf')
@@ -80,7 +76,7 @@ def find_cheapest_timer_slot(prices, now, duration_hours, start_within_hours, ti
         if average_price is None:
             continue
 
-        if average_price < best_average_price:
+        if average_price < best_average_price and not isclose(average_price, best_average_price, abs_tol=1e-12, rel_tol=0):
             best_average_price = average_price
             best_slot = {
                 'start': start,
@@ -93,7 +89,7 @@ def find_cheapest_timer_slot(prices, now, duration_hours, start_within_hours, ti
 
 def build_fixed_start_price_window(prices, start, duration_hours):
     end = start + timedelta(hours=duration_hours)
-    sorted_prices = sorted(prices, key=lambda price: price['valid_from'])
+    sorted_prices = ordered_prices(prices)
     average_price = _calculate_weighted_average_price(sorted_prices, start, end)
     if average_price is None:
         return None
@@ -103,13 +99,6 @@ def build_fixed_start_price_window(prices, start, duration_hours):
         'end': end,
         'average_price_gbp': average_price,
     }
-
-
-def _has_contiguous_price_coverage(window):
-    return all(
-        current_price['valid_to'] == next_price['valid_from']
-        for current_price, next_price in pairwise(window)
-    )
 
 
 def _calculate_weighted_average_price(prices, start, end):
