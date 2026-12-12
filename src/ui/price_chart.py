@@ -224,11 +224,11 @@ class PriceChartWidget(Gtk.Overlay):
         self._update_accessible_summary()
         self._queue_static_draw()
 
-    def get_bar_start_x(self, index):
+    def get_bar_start_x(self, index, content_width=None):
         if not self.prices or index < 0 or index >= len(self.prices):
             return None
 
-        width = self.get_width()
+        width = self.get_width() if content_width is None else content_width
         if width <= 0:
             return None
 

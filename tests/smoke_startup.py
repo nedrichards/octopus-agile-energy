@@ -74,7 +74,7 @@ def smoke(resource_path):
                     end = time.monotonic() + 1.5
                     while time.monotonic() < end:
                         if (window.main_view_stack.get_visible_child().get_mapped()
-                                and (view != "plan" or window.best_slot_start_time)
+                                and (view != "plan" or (window.best_slot_start_time and window.plan_price_chart.get_width() > 0))
                                 and window.get_width() > 0 and window.price_chart.get_width() > 0):
                             break
                         GLib.MainContext.default().iteration(False)
@@ -123,6 +123,18 @@ def smoke(resource_path):
                         window.usage_period_box.set_selected(0)
                     else:
                         assert window.best_slot_start_time
+                        # A late result must remain visible when the viewport narrows.
+                        chart = window.plan_price_chart
+                        adjustment = window.plan_chart_scroller.get_hadjustment()
+                        chart.set_highlight_range(window.chart_prices[-1]["valid_from"], window.chart_prices[-1]["valid_to"])
+                        adjustment.set_value(0)
+                        adjustment.emit("changed")
+                        x = chart.get_bar_start_x(len(window.chart_prices) - 1)
+                        end = time.monotonic() + 0.5
+                        while x >= adjustment.get_value() + adjustment.get_page_size() and time.monotonic() < end:
+                            GLib.MainContext.default().iteration(False)
+                            time.sleep(0.005)
+                        assert adjustment.get_value() <= x < adjustment.get_value() + adjustment.get_page_size()
                         spin = window.duration_spin_button
                         initial = spin.get_value()
                         assert spin.on_key_pressed(None, Gdk.KEY_Home, 0, 0)

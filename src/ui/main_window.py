@@ -805,6 +805,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_price_chart.set_horizontal_adjustment(
             self.plan_chart_scroller.get_hadjustment()
         )
+        self._connect_signal(
+            self.plan_chart_scroller.get_hadjustment(), "changed", self._on_plan_viewport_changed
+        )
         self.plan_chart_column.append(self.plan_chart_scroller)
 
         plan_scroll = Gtk.ScrolledWindow.new()
@@ -1922,6 +1925,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.comparison_hint.set_text(message or "")
         self.comparison_hint.set_visible(bool(message))
 
+    def _on_plan_viewport_changed(self, adjustment):
+        # A result can arrive before the first allocation. Adjustment bounds
+        # change on allocation, whereas a manual scroll only changes its value.
+        chart = self.plan_price_chart
+        if chart.highlight_start_time is None or chart.selected_index >= 0 or not adjustment.get_page_size():
+            return
+        index = self._find_chart_index_for_time(chart.highlight_start_time)
+        if index is not None:
+            # Let GtkViewport finish updating its child transform first.
+            GLib.idle_add(self._scroll_chart_to_index, index, chart, self.plan_chart_scroller)
+
     def _scroll_chart_to_time(self, target_time):
         target_index = self._find_chart_index_for_time(target_time)
         if target_index is None:
@@ -1947,12 +1961,11 @@ class MainWindow(Adw.ApplicationWindow):
         return None
 
     def _scroll_chart_to_index(self, target_index, chart, scroller):
-        target_x = chart.get_bar_start_x(target_index)
-        if target_x is None:
+        if self._closed:
             return False
-
         adjustment = scroller.get_hadjustment()
-        if adjustment is None:
+        target_x = chart.get_bar_start_x(target_index, adjustment.get_upper())
+        if target_x is None:
             return False
 
         scroll_value = get_chart_scroll_value(
