@@ -5,6 +5,7 @@ import weakref
 import cairo
 from gi.repository import Adw, Gdk, Gtk, Pango, PangoCairo
 
+from ..price_formatting import format_pence
 from ..usage_insights import build_paid_rate_presentation
 from ..utils import weak_callback
 
@@ -17,6 +18,7 @@ class PaidRateChart(Gtk.Box):
         self.history = []
         self._presentation = build_paid_rate_presentation([])
         self._static_surface = None
+        self._plot_left = 52
         self._style_handlers = []
         self._style_finalizer = weakref.finalize(self, self._disconnect_style_handlers, self._style_handlers)
         self.points = []
@@ -178,7 +180,7 @@ class PaidRateChart(Gtk.Box):
 
     def _select_at_x(self, x):
         if self.points:
-            fraction = (x - 52) / max(1, self.area.get_width() - 68)
+            fraction = (x - self._plot_left) / max(1, self.area.get_width() - self._plot_left - 16)
             selected = max(0, min(len(self.points) - 1, round(fraction * (len(self.points) - 1))))
             self.area.grab_focus()
             if selected != self.selected:
@@ -234,28 +236,33 @@ class PaidRateChart(Gtk.Box):
         found, accent = area.get_style_context().lookup_color("accent_color")
         rgb = (accent.red, accent.green, accent.blue) if found else fg
         low, high = self._period_data["bounds"]
-        left, top, plot_width, plot_height = 52, 18, max(1, width - 68), height - 48
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_scale_new(0.85))
 
-        def label(text, x, y, align=0):
+        def make_label(text):
             layout = area.create_pango_layout(text)
-            attrs = Pango.AttrList()
-            attrs.insert(Pango.attr_scale_new(0.85))
             layout.set_attributes(attrs)
+            return layout
+
+        def draw_label(layout, x, y, align):
             text_width, _ = layout.get_pixel_size()
             cr.set_source_rgba(*fg, 0.65)
             cr.move_to(x - text_width * align, y)
             PangoCairo.show_layout(cr, layout)
 
-        for value in (low, (low + high) / 2, high):
+        ticks = [(value, make_label(format_pence(value))) for value in (low, (low + high) / 2, high)]
+        self._plot_left = max(layout.get_pixel_size()[0] for _, layout in ticks) + 12
+        left, top, plot_width, plot_height = self._plot_left, 18, max(1, width - self._plot_left - 16), height - 48
+        for value, layout in ticks:
             y = top + (high - value) / (high - low) * plot_height
             cr.set_source_rgba(*fg, 0.1)
             cr.set_line_width(1)
             cr.move_to(left, y)
             cr.line_to(left + plot_width, y)
             cr.stroke()
-            label(f"{value:.1f}p", left - 8, y - 8, 1)
+            draw_label(layout, left - 8, y - 8, 1)
         for text, align in zip(self._period_data["edge_labels"], (0, 1), strict=False):
-            label(text, left + plot_width * align, height - 20, align)
+            draw_label(make_label(text), left + plot_width * align, height - 20, align)
         segments = [[(left + x * plot_width, top + y * plot_height) for x, y in segment]
                     for segment in self._period_data["segments"]]
         for segment in segments:
@@ -288,7 +295,7 @@ class PaidRateChart(Gtk.Box):
         found, accent = area.get_style_context().lookup_color("accent_color")
         rgb = (accent.red, accent.green, accent.blue) if found else fg
         low, high = self._period_data["bounds"]
-        left, top, plot_width, plot_height = 52, 18, max(1, width - 68), height - 48
+        left, top, plot_width, plot_height = self._plot_left, 18, max(1, width - self._plot_left - 16), height - 48
         x = left + self.selected / max(1, len(self.points) - 1) * plot_width
         cr.set_source_rgba(*fg, 0.3)
         cr.set_line_width(1)

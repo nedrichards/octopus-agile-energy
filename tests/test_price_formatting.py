@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from price_formatting import format_gbp, format_unit_price_gbp
+from price_formatting import format_gbp, format_unit_price_gbp, format_unit_price_pence
 
 
 class PriceFormattingTests(unittest.TestCase):
@@ -17,12 +17,17 @@ class PriceFormattingTests(unittest.TestCase):
     def test_format_gbp_supports_whole_pound_amounts(self):
         self.assertEqual(format_gbp(-12.4, decimals=0), "-£12")
 
-    def test_format_unit_price_gbp_adds_kwh_suffix(self):
-        self.assertEqual(format_unit_price_gbp(-0.061), "-£0.061/kWh")
-        self.assertEqual(format_unit_price_gbp(-0.0001), "-£0.0001/kWh")
-        self.assertEqual(format_unit_price_gbp(0.1999), "£0.1999/kWh")
-        self.assertEqual(format_unit_price_gbp(0.20), "£0.20/kWh")
-        self.assertEqual(format_unit_price_gbp(-0.00001), "£0.00/kWh")
+    def test_unit_prices_show_two_places_in_the_displayed_currency(self):
+        self.assertEqual(format_unit_price_gbp(-0.061), "-£0.06/kWh")
+        self.assertEqual(format_unit_price_gbp(-0.0001), "£0.00/kWh")
+        self.assertEqual(format_unit_price_gbp(0.1999), "£0.20/kWh")
+        self.assertEqual(format_unit_price_gbp(1), "£1.00/kWh")
+        self.assertEqual(format_unit_price_pence(19.999), "20.00p/kWh")
+        self.assertEqual(format_unit_price_pence(-0.001), "0.00p/kWh")
+
+    def test_half_pennies_round_away_from_zero(self):
+        self.assertEqual(format_unit_price_gbp(0.145), "£0.15/kWh")
+        self.assertEqual(format_unit_price_gbp(-0.125), "-£0.13/kWh")
 
 
 if __name__ == "__main__":

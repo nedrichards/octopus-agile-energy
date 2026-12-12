@@ -34,8 +34,8 @@ class PriceBandTests(unittest.TestCase):
         self.assertEqual(get_price_band(HIGH_PRICE_THRESHOLD_GBP), PRICE_BAND_HIGH)
 
     def test_threshold_formatting_preserves_half_pence(self):
-        self.assertEqual(format_price_threshold(LOW_PRICE_THRESHOLD_GBP), "20p/kWh")
-        self.assertEqual(format_price_threshold(HIGH_PRICE_THRESHOLD_GBP), "26.5p/kWh")
+        self.assertEqual(format_price_threshold(LOW_PRICE_THRESHOLD_GBP), "20.00p/kWh")
+        self.assertEqual(format_price_threshold(HIGH_PRICE_THRESHOLD_GBP), "26.50p/kWh")
 
 
 if __name__ == '__main__':

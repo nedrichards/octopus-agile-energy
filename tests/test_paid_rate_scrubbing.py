@@ -8,7 +8,7 @@ from src.ui.paid_rate_chart import PaidRateChart
 
 class PaidRateScrubbingTests(unittest.TestCase):
     def chart(self):
-        chart = SimpleNamespace(points=list(range(11)), selected=0, area=Mock(), _describe=Mock())
+        chart = SimpleNamespace(points=list(range(11)), _plot_left=52, selected=0, area=Mock(), _describe=Mock())
         chart.area.get_width.return_value = 168
         chart._select_at_x = lambda x: PaidRateChart._select_at_x(chart, x)
         chart._drag_cancel = lambda gesture, sequence: PaidRateChart._drag_cancel(chart, gesture, sequence)
@@ -25,6 +25,12 @@ class PaidRateScrubbingTests(unittest.TestCase):
         PaidRateChart._drag_end(chart, gesture, -100, 0)
         self.assertEqual(chart.selected, 0)
         self.assertIsNone(chart._drag_start_x)
+
+    def test_selection_uses_the_measured_price_label_margin(self):
+        chart = self.chart()
+        chart._plot_left = 72
+        chart._select_at_x(112)
+        self.assertEqual(chart.selected, 5)
 
     def test_vertical_motion_yields_to_scrolling(self):
         chart, gesture = self.chart(), Mock()

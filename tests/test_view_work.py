@@ -147,7 +147,7 @@ class ViewWorkTests(unittest.TestCase):
     def test_paid_rate_selection_only_redraws_interaction_layer(self):
         chart = SimpleNamespace(
             points=[("2026-09-01", 10.0)], selected=0,
-            _period_data={"descriptions": [("10.0p/kWh", "30 days to 01 Sep 2026")]},
+            _period_data={"descriptions": [("10.00p/kWh", "30 days to 01 Sep 2026")]},
             value=Mock(), detail=Mock(), area=Mock(), _base_area=Mock(),
         )
         PaidRateChart._describe(chart)
@@ -177,6 +177,7 @@ class ViewWorkTests(unittest.TestCase):
     def test_forecast_estimate_uses_unrounded_daily_consumption(self):
         result = add_usage_cost_insights({"avg_daily_kwh": 8.0049}, [], 0.75, 0.013)
         self.assertEqual(result["daily_total_cost_text"], "£6.02/day")
+        self.assertEqual(result["monthly_cost_text"], "£180.50")
 
     def test_cost_chart_requires_complete_readings_by_the_sync_time(self):
         insight = {"chart_dates": ["2026-03-29"]}

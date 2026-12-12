@@ -63,10 +63,10 @@ class UsageInsightsTests(unittest.TestCase):
 
         self.assertEqual(result["baseline_text"], "~200 W")
         self.assertEqual(result["cheap_rate_text"], "40%")
-        self.assertEqual(result["average_unit_text"], "12.5p/kWh")
+        self.assertEqual(result["average_unit_text"], "12.50p/kWh")
         self.assertIn("negative prices", result["cheap_rate_detail"])
-        self.assertIn("below 20p/kWh", result["cheap_rate_detail"])
-        self.assertIn("at 26.5p/kWh or above", result["average_unit_detail"])
+        self.assertIn("below 20.00p/kWh", result["cheap_rate_detail"])
+        self.assertIn("at 26.50p/kWh or above", result["average_unit_detail"])
 
     def test_rate_capture_handles_old_cached_daily_costs_without_price_bands(self):
         result = build_usage_pattern_insights([], [{
@@ -78,7 +78,7 @@ class UsageInsightsTests(unittest.TestCase):
         }])
 
         self.assertEqual(result["cheap_rate_text"], "—")
-        self.assertEqual(result["average_unit_text"], "12.5p/kWh")
+        self.assertEqual(result["average_unit_text"], "12.50p/kWh")
         self.assertIn("Refresh usage history", result["cheap_rate_detail"])
 
     def test_rate_capture_accepts_a_complete_spring_clock_change_day(self):
@@ -95,7 +95,7 @@ class UsageInsightsTests(unittest.TestCase):
         }])
 
         self.assertEqual(result["cheap_rate_text"], "40%")
-        self.assertEqual(result["average_unit_text"], "12.5p/kWh")
+        self.assertEqual(result["average_unit_text"], "12.50p/kWh")
 
     def test_rate_capture_rejects_an_older_price_band_version(self):
         result = build_usage_pattern_insights([], [{

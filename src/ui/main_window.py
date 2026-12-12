@@ -3121,7 +3121,7 @@ class MainWindow(Adw.ApplicationWindow):
         for area in (self.usage_chart_base_area, self.usage_chart_interaction_area):
             area.set_content_width(content_width)
             area.set_content_height(content_height)
-        self.usage_chart_margin_left = 50
+        self.usage_chart_margin_left = 56
         self.usage_chart_margin_right = 10 if compact else 15
         self.usage_chart_margin_top = 16 if compact else 20
         self.usage_chart_margin_bottom = 26 if compact else 30
@@ -3632,6 +3632,9 @@ class MainWindow(Adw.ApplicationWindow):
             chart_height,
         )
 
+        chart_unit = getattr(self, "usage_chart_unit", "kWh")
+        if chart_unit == "£":
+            step = max(step, 0.01)
         current_grid_value = math.ceil(display_min_value / step) * step
         while current_grid_value <= max_value + 0.0001:
             line_y = zero_y - (current_grid_value / value_range) * chart_height
@@ -3641,13 +3644,8 @@ class MainWindow(Adw.ApplicationWindow):
             cr.line_to(margin_left + chart_width, round(line_y) + 0.5)
             cr.stroke()
 
-            chart_unit = getattr(self, "usage_chart_unit", "kWh")
             if chart_unit == "£":
-                label = (
-                    format_gbp(current_grid_value)
-                    if current_grid_value < 10
-                    else format_gbp(current_grid_value, decimals=0)
-                )
+                label = format_gbp(current_grid_value)
             else:
                 label_value = f"{current_grid_value:.0f}" if current_grid_value >= 10 else f"{current_grid_value:.1f}"
                 label = f"{label_value}kWh"

@@ -1,9 +1,9 @@
 try:
-    from .price_formatting import format_unit_price_gbp
+    from .price_formatting import format_unit_price_gbp, price_difference_pence
     from .time_formatting import format_time_from_now, format_uk_time_window
     from .uk_time import UK_TIMEZONE
 except ImportError:
-    from price_formatting import format_unit_price_gbp
+    from price_formatting import format_unit_price_gbp, price_difference_pence
     from time_formatting import format_time_from_now, format_uk_time_window
     from uk_time import UK_TIMEZONE
 
@@ -95,23 +95,18 @@ def format_timer_slot_detail(slot, best_average_price, now=None):
     return detail
 
 
-def _price_delta_pence(average_price, best_average_price):
-    # Compare the displayed rates so equal prices never have a visible surcharge.
-    return round((round(average_price, 4) - round(best_average_price, 4)) * 100, 2)
-
-
 def format_price_delta(average_price, best_average_price):
-    delta = _price_delta_pence(average_price, best_average_price)
-    return f"{delta:+g}p/kWh" if delta else None
+    delta = price_difference_pence(average_price, best_average_price)
+    return f"{delta:+.2f}p/kWh" if delta else None
 
 
 def format_price_comparison(average_price, best_average_price):
-    delta = _price_delta_pence(average_price, best_average_price)
+    delta = price_difference_pence(average_price, best_average_price)
     if not delta:
         return "Same as cheapest"
 
     comparison = "more" if delta > 0 else "less"
-    return f"{abs(delta):g}p/kWh {comparison}"
+    return f"{abs(delta):.2f}p/kWh {comparison}"
 
 
 def _format_timer_relative_start(slot, now):

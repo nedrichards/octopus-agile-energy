@@ -728,6 +728,8 @@ class PriceChartWidget(Gtk.Overlay):
         else:
             step = 0.1
 
+        # Never label multiple grid lines with the same rounded pound amount.
+        step = max(step, 0.01)
         current_grid_price = math.ceil(geometry["display_min_price"] / step) * step
         while current_grid_price <= geometry["display_max_price"] + 0.0001:
             line_y = chart_zero_y - (current_grid_price / price_range) * chart_height

@@ -58,7 +58,7 @@ def add_usage_cost_insights(insight, complete_daily_costs, avg_unit_price, stand
     insight["daily_cost_text"] = f"{format_gbp(daily_energy)}/day"
     if daily_total is not None:
         insight["daily_total_cost_text"] = f"{format_gbp(daily_total)}/day"
-        insight["monthly_cost_text"] = format_gbp(daily_total * 30, decimals=0)
+        insight["monthly_cost_text"] = format_gbp(daily_total * 30)
     return insight
 
 

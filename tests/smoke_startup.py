@@ -61,7 +61,7 @@ def smoke(resource_path):
                            for i in range(1, 48 * 31) if not 48 * 7 <= i <= 48 * 9]
                 data = merge_usage_history(None, samples, [], start)
                 prices = [{"valid_from": start + i * step, "valid_to": start + (i + 1) * step,
-                           "price_gbp": (i % 20 - 3) / 100} for i in range(150) if i != 54]
+                           "price_gbp": (i % 20 - 3) / 100 + 0.0017} for i in range(150) if i != 54]
                 window._apply_processed_prices(prices, window._fetch_generation, start)
                 with patch.object(window, "_get_usage_cache", return_value=(data, 1)):
                     window._load_usage_dashboard_background(window._usage_analysis_generation, "synthetic", "", prices, None)
@@ -93,6 +93,10 @@ def smoke(resource_path):
                     assert window.switcher_bar.get_reveal() == (width == 390)
                     if view == "prices":
                         assert window.price_card_description.get_visible()
+                        rate = window.current_price_data["price_gbp"]
+                        text = f"{'-' if rate < 0 else ''}£{abs(rate):.2f}/kWh"
+                        assert window.price_summary_title == text
+                        assert text in window.price_chart._build_accessible_slot_summary(0)
                         assert "–" in window.price_card_description.get_text()
                         chart = window.price_chart
                         chart.set_compact_mode(True, width, 60)

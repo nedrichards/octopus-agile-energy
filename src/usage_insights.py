@@ -9,6 +9,7 @@ from .price_bands import (
     PRICE_BAND_VERSION,
     format_price_threshold,
 )
+from .price_formatting import format_unit_price_pence
 from .uk_time import (
     UK_TIMEZONE,
     expected_half_hours_for_local_day,
@@ -161,16 +162,17 @@ def build_paid_rate_presentation(history):
         descriptions = []
         for index, (day, value) in enumerate(points):
             if day not in labels:
-                labels[day] = f"30 days to {date.fromisoformat(day):%d %b %Y}"
-            text = labels[day]
+                text = f"30 days to {date.fromisoformat(day):%d %b %Y}"
+                if value is None:
+                    text += " · Incomplete coverage"
+                labels[day] = (format_unit_price_pence(value) if value is not None else "—", text)
+            descriptions.append(labels[day])
             if value is None:
-                text += " · Incomplete coverage"
                 if segment:
                     segments.append(segment)
                     segment = []
             else:
                 segment.append((index / max(1, len(points) - 1), (high - value) / (high - low)))
-            descriptions.append((f"{value:.1f}p/kWh" if value is not None else "—", text))
         if segment:
             segments.append(segment)
         periods[months] = {
@@ -297,7 +299,7 @@ def build_trailing_paid_rate(daily_costs, synced_at):
         return _insight_empty(f"{detail} Needs non-zero matched usage.")
     if len(days) < 30:
         detail += " Incomplete days excluded."
-    return {"text": f"{cost / kwh * 100:.1f}p/kWh", "detail": detail}
+    return {"text": format_unit_price_pence(cost / kwh * 100), "detail": detail}
 
 
 def _build_usage_pattern_insights(parsed_samples, daily_costs=None):
@@ -399,7 +401,7 @@ def _build_rate_capture(daily_costs: list[dict]):
         return {
             "cheap_rate_text": "—",
             "cheap_rate_detail": "Refresh usage history to classify cheap-rate usage.",
-            "average_unit_text": f"{average_unit_pence:.1f}p/kWh",
+            "average_unit_text": format_unit_price_pence(average_unit_pence),
             "average_unit_detail": "Effective energy rate across matched days.",
         }
 
@@ -417,7 +419,7 @@ def _build_rate_capture(daily_costs: list[dict]):
             f"{format_price_threshold(LOW_PRICE_THRESHOLD_GBP)}."
             f"{negative_detail}"
         ),
-        "average_unit_text": f"{average_unit_pence:.1f}p/kWh",
+        "average_unit_text": format_unit_price_pence(average_unit_pence),
         "average_unit_detail": (
             f"{high_share:.0f}% of usage was at "
             f"{format_price_threshold(HIGH_PRICE_THRESHOLD_GBP)} or above."

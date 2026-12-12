@@ -66,8 +66,8 @@ class FindCheapestPresentationTests(unittest.TestCase):
             presentation = build_fixed_start_presentation(slot, 0.142)
 
         self.assertEqual(presentation["window_text"], "16:00-17:30")
-        self.assertEqual(presentation["average_price_text"], "£0.173/kWh")
-        self.assertEqual(presentation["comparison_text"], "3.1p/kWh more")
+        self.assertEqual(presentation["average_price_text"], "£0.17/kWh")
+        self.assertEqual(presentation["comparison_text"], "3.10p/kWh more")
 
     def test_fixed_start_comparison_can_be_cheaper_outside_search_window(self):
         slot = {
@@ -78,7 +78,7 @@ class FindCheapestPresentationTests(unittest.TestCase):
 
         presentation = build_fixed_start_presentation(slot, 0.142)
 
-        self.assertEqual(presentation["comparison_text"], "4.2p/kWh less")
+        self.assertEqual(presentation["comparison_text"], "4.20p/kWh less")
 
     def test_builds_user_visible_rows_for_negative_price_appliance_window(self):
         day_start = datetime(2025, 5, 25, 0, 0, tzinfo=UTC)
@@ -104,16 +104,16 @@ class FindCheapestPresentationTests(unittest.TestCase):
 
         self.assertEqual(presentation["highlight_label"], "Best 3h 30m")
         self.assertEqual(presentation["best_window_text"], "12:00-15:30")
-        self.assertEqual(presentation["average_price_text"], "-£0.0614/kWh")
+        self.assertEqual(presentation["average_price_text"], "-£0.06/kWh")
         self.assertEqual(presentation["start_timer_text"], "1h")
         self.assertEqual(
             presentation["start_timer_detail"],
-            "12:17-15:47 · -£0.0614/kWh",
+            "12:17-15:47 · -£0.06/kWh · +0.01p/kWh",
         )
         self.assertEqual(presentation["finish_timer_text"], "4h")
         self.assertEqual(
             presentation["finish_timer_detail"],
-            "11:47-15:17 · -£0.0597/kWh · +0.17p/kWh",
+            "11:47-15:17 · -£0.06/kWh · +0.18p/kWh",
         )
 
     def test_returns_none_without_a_cheapest_slot(self):

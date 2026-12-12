@@ -1,3 +1,5 @@
+from .price_formatting import format_unit_price_pence
+
 PRICE_BAND_NEGATIVE = "negative"
 PRICE_BAND_LOW = "low"
 PRICE_BAND_MEDIUM = "medium"
@@ -20,5 +22,4 @@ def get_price_band(price_gbp):
 
 
 def format_price_threshold(price_gbp):
-    """Format a price-band threshold as a compact pence-per-kWh value."""
-    return f"{round(price_gbp * 100, 3):g}p/kWh"
+    return format_unit_price_pence(price_gbp * 100)

@@ -62,13 +62,21 @@ class PlanBoundaries(unittest.TestCase):
         self.assertEqual(view["average_price_text"], selection["average_price_text"])
         self.assertEqual(selection["highlight_start"], now)
 
+    def test_matching_display_prices_do_not_change_the_cheapest_start(self):
+        prices = forecast([0.1441, 0.1411])
+        view, selection = MainWindow._build_plan_presentation(prices, START, 0.5, 1, START)
+        self.assertEqual(view["highlight_start"], START + STEP)
+        self.assertEqual(view["average_price_text"], "£0.14/kWh")
+        self.assertEqual(selection["average_price_text"], "£0.14/kWh")
+        self.assertEqual(selection["comparison_text"], "0.30p/kWh more")
+
     def test_comparisons_distinguish_the_deadline_and_support_later_starts(self):
         prices = forecast([0.10, 0.10, 0.10, 0.10, 0.05])
         _, at_limit = MainWindow._build_plan_presentation(prices, START, 1, 2, START + 2 * STEP)
         _, later = MainWindow._build_plan_presentation(prices, START, 1, 2, START + 3 * STEP)
         self.assertFalse(at_limit["outside_deadline"])
         self.assertTrue(later["outside_deadline"])
-        self.assertEqual(later["comparison_text"], "2.5p/kWh less")
+        self.assertEqual(later["comparison_text"], "2.50p/kWh less")
 
     def test_timer_searches_only_distinct_sets_of_windows(self):
         prices = forecast([0.15] * 6)

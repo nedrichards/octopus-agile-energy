@@ -94,7 +94,7 @@ class TrailingPaidRateTests(unittest.TestCase):
         days += [self.day(start - timedelta(days=1), cost=999),
                  self.day(date(2026, 9, 7), cost=999)]
         result = build_usage_dashboard_data([], "2026-09-07T10:00:00Z", days)
-        self.assertEqual(result["average_unit_text"], "16.2p/kWh")
+        self.assertEqual(result["average_unit_text"], "16.15p/kWh")
         self.assertIn("30/30", result["average_unit_detail"])
         self.assertIn("08 Aug 2026–06 Sep 2026", result["average_unit_detail"])
 
@@ -104,7 +104,7 @@ class TrailingPaidRateTests(unittest.TestCase):
         days[1]["sample_count"] = 47
         days[2]["missing_rate_count"] = 1
         result = build_trailing_paid_rate(days, "2026-09-07T10:00:00Z")
-        self.assertEqual(result["text"], "20.0p/kWh")
+        self.assertEqual(result["text"], "20.00p/kWh")
         self.assertIn("1/30", result["detail"])
 
     def test_clock_changes_and_uk_midnight(self):
@@ -112,7 +112,7 @@ class TrailingPaidRateTests(unittest.TestCase):
                           (date(2026, 10, 25), "2026-10-26T00:00:00Z")):
             with self.subTest(day=day):
                 result = build_trailing_paid_rate([self.day(day, cost=-1)], sync)
-                self.assertEqual(result["text"], "-10.0p/kWh")
+                self.assertEqual(result["text"], "-10.00p/kWh")
                 self.assertIn("1/30", result["detail"])
 
     def test_empty_and_zero_usage(self):
