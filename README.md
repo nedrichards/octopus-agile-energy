@@ -173,13 +173,26 @@ Upon first launch, the application opens setup so you can choose the correct tar
 
 Usage keeps detailed half-hour readings for up to 120 days and compact local daily totals for up to five years. The longer views compare complete periods and deliberately avoid attributing seasonal changes to weather or another cause. This account-specific archive stays in the application's local cache and is replaced when the configured account changes. Available history can be shorter after moving home or replacing a meter because the app does not combine independent supplies or meter serials.
 
-The selected workspace, Plan duration, and search window are remembered between runs. Plan compares starting now with future half-hour starts that fit the search window. It weights each rate by the time spent in that half-hour, including the remaining minutes now and the partial interval at the end. Ties favour the earliest start. Select any half-hour on the chart to compare the price of starting the same-duration run then with the cheapest result. Durations can be adjusted in 30-minute steps for appliances that do not run in whole hours, with appliance-timer options showing whole-hour start and finish values, exact windows, and price differences from the cheapest window. It stacks the result and chart on smaller windows, then uses a two-column chart-and-controls layout when more width is available.
+Use the header to switch between Prices, Plan and Usage. In narrow windows the
+switcher moves to the bottom. Press **?** to see keyboard shortcuts, including
+chart navigation. The app remembers the selected workspace and Plan settings.
+
+In Plan, choose a **Run time** in half-hour steps and use **Finish within** to
+set the deadline. Plan checks starting now, each future half-hour boundary and
+the last possible start that finishes on time. It weights each rate by the
+minutes spent in that interval. For example, a one-hour run from 15:20 uses
+10 minutes at the 15:00 rate, 30 at the 15:30 rate and 20 at the 16:00 rate.
+Ties favour the earliest start.
+
+Select a half-hour on the chart to compare that start with the cheapest run.
+For appliances with whole-hour timers, Plan shows how long to delay the start
+or finish, the resulting times and any price difference.
 
 For a one-off launch into a particular workspace, use `--tab prices`, `--tab plan`, or `--tab usage`. This does not replace the workspace remembered for normal launches.
 
 The rolling 30-day price chart in Usage offers 6-month, 12-month and 24-month
 views when enough history exists and they show distinct periods,
-alongside All available. The first 29 days of readings establish the initial average. Shorter histories show their available span without
+alongside **All** for the full history. The first 29 days of readings establish the initial average. Shorter histories show their available span without
 a period selector. Each daily point divides the preceding 30 days' matched
 energy charges by their consumption; standing charges are excluded. Windows
 with missing readings or rates appear as gaps. Click or drag sideways across the chart, or use Left,
@@ -188,8 +201,8 @@ backfills historical half-hour readings and tariffs and can take longer than
 normal; subsequent refreshes use a seven-day overlap. Once a week, automatic refresh also
 rechecks older gaps within the last 120 days, fetching only affected ranges within
 one 14-day span. Toolbar Refresh triggers this bounded recheck immediately.
-Preferences’ **Recheck older usage history** also checks gaps across the stored
-five-year archive, with the same limit; repeat it to work through further gaps.
+In Preferences, **Recheck Older History** checks gaps across the stored
+five-year archive with the same limit. Repeat it to work through further gaps.
 Complete older days stay cached. Missing readings are never treated as zero usage.
 Only daily cost totals are retained
 for the longer history, alongside the existing consumption archive.
