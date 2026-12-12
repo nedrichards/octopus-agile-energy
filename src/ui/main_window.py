@@ -41,7 +41,7 @@ from ..price_logic import (
 from ..price_logic import find_cheapest_slot as calculate_cheapest_slot
 from ..price_logic import find_cheapest_timer_slot as calculate_cheapest_timer_slot
 from ..secrets_manager import get_api_key
-from ..time_formatting import format_uk_time_window
+from ..time_formatting import format_uk_time, format_uk_time_window
 from ..uk_time import UK_TIMEZONE, expected_half_hours_for_local_day, is_complete_usage_day
 from ..usage_history import (
     ACCOUNT_NUMBER_PATTERN,
@@ -69,13 +69,13 @@ from .adaptive_layout import (
     get_chart_slot_count,
     get_content_margin,
     get_plan_chart_width,
+    get_plan_layout,
     get_price_summary_mode,
     get_time_label_interval,
     get_usage_chart_content_width,
     get_usage_chart_width,
     get_usage_details_max_width,
     is_compact_width,
-    is_plan_wide_layout,
     is_usage_details_wide_layout,
     is_usage_wide_layout,
 )
@@ -191,6 +191,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._ui_update_timer_id = None
         self._layout_refresh_id = None
         self._style_handlers = []
+        self._allocated_size = None
         self._adaptive_layout_signature = None
         self._usage_chart_layout_signature = None
         self._standing_charge_fetches = set()
@@ -201,9 +202,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._connect_signal(self, "close-request", self._on_close_request)
         self._connect_signal(self, "notify::visible", self.on_visibility_change)
         self._connect_signal(self, "notify::is-active", self.on_visibility_change)
-        self._connect_signal(self, "notify::default-width", self.on_window_width_changed)
-        self._connect_signal(self, "notify::default-height", self.on_window_width_changed)
-        self._connect_signal(self, "notify::maximized", self.on_window_state_changed)
 
         self.network_monitor = Gio.NetworkMonitor.get_default()
         self._network_handler_id = self.network_monitor.connect("network-changed", self._on_network_changed)
@@ -770,11 +768,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_state_stack.set_visible_child_name("pending")
         self._usage_loading_delay_id = GLib.timeout_add(200, self._show_delayed_usage_loading)
 
-        # Planning page. It stacks on compact and regular windows, then becomes
-        # a chart-and-controls workspace when enough width is available.
+        # The same chart and controls move between Plan layouts.
         self.plan_page_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.plan_layout_view = Adw.MultiLayoutView.new()
-        self.plan_layout_view.set_valign(Gtk.Align.START)
+        self.plan_layout_view.set_vexpand(True)
         self.plan_layout_view.set_hexpand(True)
         self.plan_page_box.append(self.plan_layout_view)
 
@@ -785,6 +782,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_chart_scroller.set_overflow(Gtk.Overflow.HIDDEN)
         self.plan_chart_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self.plan_chart_scroller.set_hexpand(True)
+        self.plan_chart_scroller.set_vexpand(True)
         self.plan_chart_scroller.set_propagate_natural_height(True)
         self.plan_price_chart = PriceChartWidget()
         self.plan_price_chart.set_vexpand(True)
@@ -801,6 +799,7 @@ class MainWindow(Adw.ApplicationWindow):
         plan_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         plan_scroll.set_vexpand(True)
         plan_scroll.set_child(self.plan_page_box)
+        self.plan_viewport = plan_scroll.get_child()
 
         usage_chart_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         usage_chart_box.add_css_class("card")
@@ -1179,47 +1178,46 @@ class MainWindow(Adw.ApplicationWindow):
         self.price_chart_section.append(bottom_content_box)
         overall_content_box.insert_child_after(self.price_chart_section, top_clamp)
 
-        # Planning controls and results remain visible in their own workspace.
-        self.plan_pane = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        self.plan_pane.set_valign(Gtk.Align.START)
-        self.plan_result_group = Adw.PreferencesGroup()
-        self.plan_result_group.set_title("Cheapest time")
+        self.plan_controls_group = Adw.PreferencesGroup(title="Plan a run")
+        self.plan_result_group = Adw.PreferencesGroup(title="Cheapest time")
+        self.plan_timer_group = Adw.PreferencesGroup(title="Appliance timers")
 
-        self.plan_controls_group = Adw.PreferencesGroup()
-        self.plan_controls_group.set_title("Plan a run")
-        self.plan_pane.append(self.plan_controls_group)
-        self.plan_pane.append(self.plan_result_group)
+        # Move the same controls and chart between layouts without losing selection.
+        groups = ("plan-controls", "plan-result", "plan-timers")
+        for name in ("narrow", "wide", "expanded"):
+            expanded = name == "expanded"
+            grid = Gtk.Grid(column_spacing=PLAN_COLUMN_SPACING, row_spacing=24 if expanded else 18)
+            grid.set_column_homogeneous(expanded)
+            chart = Adw.LayoutSlot.new("plan-chart")
+            if expanded:
+                # Spanning all columns keeps the controls still if timers disappear.
+                chart.set_vexpand(True)
+                grid.attach(chart, 0, 1, len(groups), 1)
+            else:
+                grid.set_valign(Gtk.Align.START)
+                chart.set_hexpand(True)
+                if name == "wide":
+                    grid.attach(chart, 0, 0, 1, len(groups))
+                else:
+                    grid.attach(chart, 0, len(groups), 1, 1)
+            for i, group in enumerate(groups):
+                slot = Adw.LayoutSlot.new(group)
+                if name == "wide":
+                    slot.set_size_request(PLAN_PANE_WIDTH, -1)
+                    slot.set_hexpand(False)
+                    grid.attach(slot, 1, i, 1, 1)
+                elif expanded:
+                    grid.attach(slot, i, 0, 1, 1)
+                else:
+                    grid.attach(slot, 0, i, 1, 1)
+            layout = Adw.Layout.new(grid)
+            layout.set_name(name)
+            self.plan_layout_view.add_layout(layout)
 
-        self.plan_timer_group = Adw.PreferencesGroup()
-        self.plan_timer_group.set_title("Appliance timers")
-        self.plan_pane.append(self.plan_timer_group)
-
-        narrow_plan_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        narrow_plan_box.set_valign(Gtk.Align.START)
-        narrow_plan_pane_slot = Adw.LayoutSlot.new("plan-pane")
-        narrow_plan_chart_slot = Adw.LayoutSlot.new("plan-chart")
-        narrow_plan_box.append(narrow_plan_pane_slot)
-        narrow_plan_box.append(narrow_plan_chart_slot)
-        narrow_plan_layout = Adw.Layout.new(narrow_plan_box)
-        narrow_plan_layout.set_name("narrow")
-
-        wide_plan_box = Gtk.Box.new(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=PLAN_COLUMN_SPACING,
-        )
-        wide_plan_box.set_valign(Gtk.Align.START)
-        wide_plan_chart_slot = Adw.LayoutSlot.new("plan-chart")
-        wide_plan_chart_slot.set_hexpand(True)
-        wide_plan_pane_slot = Adw.LayoutSlot.new("plan-pane")
-        wide_plan_box.append(wide_plan_chart_slot)
-        wide_plan_box.append(wide_plan_pane_slot)
-        wide_plan_layout = Adw.Layout.new(wide_plan_box)
-        wide_plan_layout.set_name("wide")
-
-        self.plan_layout_view.add_layout(narrow_plan_layout)
-        self.plan_layout_view.add_layout(wide_plan_layout)
+        self.plan_layout_view.set_child("plan-controls", self.plan_controls_group)
+        self.plan_layout_view.set_child("plan-result", self.plan_result_group)
+        self.plan_layout_view.set_child("plan-timers", self.plan_timer_group)
         self.plan_layout_view.set_child("plan-chart", self.plan_chart_column)
-        self.plan_layout_view.set_child("plan-pane", self.plan_pane)
         self.plan_layout_view.set_layout_name("narrow")
 
         # --- Duration input ---
@@ -1263,27 +1261,34 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_result_group.add(self.best_slot_message_row)
 
         self.best_slot_result_row, self.best_slot_result_label = self._create_summary_value_row("Best window")
-        self.best_slot_result_label.add_css_class("heading")
+        self.best_slot_result_label.add_css_class("title-2")
         self.plan_result_group.add(self.best_slot_result_row)
         self.average_price_row, self.average_price_label = self._create_summary_value_row("Average price")
         self.plan_result_group.add(self.average_price_row)
 
-        self.comparison_hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.comparison_hint = Gtk.Label(
+            label="Select a half-hour to compare start times.", wrap=True, justify=Gtk.Justification.CENTER,
+        )
         self.comparison_hint.add_css_class("dim-label")
         self.comparison_hint.add_css_class("caption")
         self.plan_chart_column.append(self.comparison_hint)
-        self.comparison_window_row, self.comparison_window_label = self._create_summary_value_row(
-            "Selected start"
-        )
-        self.plan_result_group.add(self.comparison_window_row)
-        self.comparison_price_row, self.comparison_price_label = self._create_summary_value_row(
-            "Selected average"
-        )
-        self.plan_result_group.add(self.comparison_price_row)
-        self.comparison_delta_row, self.comparison_delta_label = self._create_summary_value_row(
-            "Compared with cheapest"
-        )
-        self.plan_result_group.add(self.comparison_delta_row)
+        # Keep the chart in place as the selection changes on narrow windows.
+        self.comparison_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=False)
+        self.comparison_box.add_css_class("boxed-list")
+        self.comparison_row = Adw.ActionRow()
+        self.comparison_row.set_use_markup(False)
+        clear = Gtk.Button(icon_name="edit-clear-symbolic", valign=Gtk.Align.CENTER)
+        clear.add_css_class("flat")
+        clear.set_tooltip_text("Clear Comparison")
+        clear.update_property([Gtk.AccessibleProperty.LABEL], ["Clear comparison"])
+        self._connect_signal(clear, "clicked", self.on_clear_comparison)
+        self.comparison_row.add_suffix(clear)
+        self.comparison_box.append(self.comparison_row)
+        comparison_clamp = Adw.Clamp(maximum_size=620, tightening_threshold=480)
+        comparison_clamp.set_child(self.comparison_box)
+        self.comparison_box.bind_property("visible", comparison_clamp, "visible")
+        comparison_clamp.set_visible(False)
+        self.plan_chart_column.append(comparison_clamp)
 
         self.start_timer_row, self.timer_label = self._create_summary_value_row("Start in")
         self.plan_timer_group.add(self.start_timer_row)
@@ -1296,18 +1301,10 @@ class MainWindow(Adw.ApplicationWindow):
             self.start_timer_row,
             self.finish_timer_row,
         ]
-        self.comparison_result_rows = [
-            self.comparison_window_row,
-            self.comparison_price_row,
-            self.comparison_delta_row,
-        ]
         self.best_slot_message_row.set_visible(True)
         self.plan_timer_group.set_visible(False)
         for row in self.best_slot_result_rows:
             row.set_visible(False)
-        for row in self.comparison_result_rows:
-            row.set_visible(False)
-        # --- End of new section ---
 
         self.time_label = Gtk.Label.new()
         self.time_label.set_markup("<span size='small'>Last updated: Never</span>")
@@ -1447,11 +1444,32 @@ class MainWindow(Adw.ApplicationWindow):
         page.set_child(spinner)
         return page, spinner
 
-    def on_window_width_changed(self, widget, _pspec):
-        self._queue_adaptive_layout()
+    def do_size_allocate(self, width, height, baseline):
+        # The default size can change before the actual window does. Apply a
+        # breakpoint crossing before measuring the children at their new width.
+        if self._closed or self._allocated_size == (width, height):
+            Adw.ApplicationWindow.do_size_allocate(self, width, height, baseline)
+            return
 
-    def on_window_state_changed(self, widget, _pspec):
-        self._queue_adaptive_layout()
+        self._allocated_size = (width, height)
+        focus = self.get_focus()
+        in_plan = focus and focus.is_ancestor(self.plan_layout_view)
+        previous_layout = self.plan_layout_view.get_layout_name()
+        self._apply_adaptive_layout(width)
+        Adw.ApplicationWindow.do_size_allocate(self, width, height, baseline)
+        if in_plan and (not focus.has_focus() or self.plan_layout_view.get_layout_name() != previous_layout):
+            # Adwaita remaps the contents on the next frame when navigation
+            # moves between the header and the bottom bar.
+            self.add_tick_callback(self._after_plan_resize, focus)
+
+    def _after_plan_resize(self, _window, _clock, focus):
+        GLib.idle_add(self._restore_plan_focus, focus)
+        return False
+
+    def _restore_plan_focus(self, focus):
+        if not self._closed and focus.get_mapped() and not focus.has_focus():
+            focus.grab_focus()
+        return False
 
     def _queue_adaptive_layout(self):
         if self._closed or self._layout_refresh_id is not None:
@@ -1474,7 +1492,8 @@ class MainWindow(Adw.ApplicationWindow):
         height = self.get_height() or self.settings.get_int("window-height")
         price_summary_mode = get_price_summary_mode(width, height)
         margin = get_content_margin(width)
-        plan_wide = is_plan_wide_layout(width)
+        plan_layout = get_plan_layout(width)
+        expanded = plan_layout == "expanded"
         usage_wide = is_usage_wide_layout(width)
         usage_details_wide = is_usage_details_wide_layout(width)
         chart_slot_count = len(self.chart_prices) if self.chart_prices else DEFAULT_CHART_SLOTS
@@ -1489,13 +1508,13 @@ class MainWindow(Adw.ApplicationWindow):
             compact,
             price_summary_mode,
             margin,
-            plan_wide,
+            plan_layout,
             usage_wide,
             usage_details_wide,
             get_chart_content_width(width, chart_slot_count),
             get_chart_height(width),
             is_compact_width(plan_chart_width),
-            get_chart_content_width(plan_chart_width, chart_slot_count),
+            get_chart_content_width(plan_chart_width, chart_slot_count, fit_forecast=expanded),
             get_chart_height(plan_chart_width),
             get_usage_chart_content_width(usage_slot_count),
             get_chart_height(usage_chart_width),
@@ -1527,9 +1546,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_updated_label.set_halign(Gtk.Align.CENTER if compact else Gtk.Align.END)
         self.usage_updated_label.set_margin_end(0 if compact else 10)
 
-        self.plan_layout_view.set_layout_name("wide" if plan_wide else "narrow")
-        self.plan_pane.set_size_request(PLAN_PANE_WIDTH if plan_wide else -1, -1)
-        self.plan_pane.set_hexpand(not plan_wide)
+        # Reserve the comparison row's space so selecting a slot keeps the plot still.
+        self.comparison_hint.set_size_request(-1, 54 if expanded else -1)
+        self.plan_layout_view.set_layout_name(plan_layout)
         self.usage_layout_view.set_layout_name("wide" if usage_wide else "narrow")
         self.usage_details_layout_view.set_layout_name(
             "wide" if usage_details_wide else "narrow"
@@ -1547,6 +1566,7 @@ class MainWindow(Adw.ApplicationWindow):
             is_compact_width(plan_chart_width),
             plan_chart_width,
             chart_slot_count,
+            fit_forecast=expanded,
         )
         self._set_usage_chart_layout(usage_chart_width)
         self._set_price_summary_mode(price_summary_mode)
@@ -1561,6 +1581,16 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.plan_comparison_start_time = chart.prices[index]['valid_from']
         self._update_plan_comparison()
+
+    def on_clear_comparison(self, _row):
+        self.plan_comparison_start_time = None
+        self._plan_input_signature = None
+        self.plan_price_chart.clear_selection()
+        self.plan_price_chart.grab_focus()
+        self._clear_plan_comparison(show_instruction=self.best_slot_start_time is not None)
+        if self._plan_in_progress:
+            # Supersede any calculation still carrying the previous selection.
+            self._update_plan_comparison()
 
     def _get_saved_main_view_name(self):
         saved_view = self.settings.get_string("selected-main-view")
@@ -1665,10 +1695,18 @@ class MainWindow(Adw.ApplicationWindow):
         now = datetime.now(UTC)
         if self.plan_comparison_start_time is not None and self.plan_comparison_start_time + timedelta(minutes=30) <= now:
             self.plan_comparison_start_time = None
+        if duration_hours > start_within_hours or not self.all_prices:
+            if self._plan_timer_id:
+                GLib.source_remove(self._plan_timer_id)
+                self._plan_timer_id = None
+            self._invalidate_plan()
+            self._apply_plan_presentation(None, None, None)
+            return
+
         prices = tuple(self.all_prices)
         signature = (duration_hours, start_within_hours, now.replace(microsecond=0), self.plan_comparison_start_time,
-                     self._get_price_data_signature(prices))
-        if prices and self.is_active() and self._plan_timer_id is None and self.main_view_stack.get_visible_child_name() == "plan":
+                     prices)
+        if self.is_active() and self._plan_timer_id is None and self.main_view_stack.get_visible_child_name() == "plan":
             self._plan_timer_id = GLib.timeout_add_seconds(60, self._refresh_visible_plan)
         if signature == self._plan_input_signature:
             return
@@ -1712,6 +1750,8 @@ class MainWindow(Adw.ApplicationWindow):
             duration_hours,
             start_within_hours,
         )
+        if not cheapest_slot:
+            return None, None
         start_timer_slot = calculate_cheapest_timer_slot(
             prices,
             now,
@@ -1719,13 +1759,12 @@ class MainWindow(Adw.ApplicationWindow):
             start_within_hours,
             "start",
         )
-        finish_timer_slot = calculate_cheapest_timer_slot(
-            prices,
-            now,
-            duration_hours,
-            start_within_hours,
-            "finish",
-        )
+        # Whole-hour runs have identical feasible start and finish timer windows.
+        finish_timer_slot = start_timer_slot
+        if duration_hours % 1:
+            finish_timer_slot = calculate_cheapest_timer_slot(
+                prices, now, duration_hours, start_within_hours, "finish"
+            )
         presentation = build_find_cheapest_presentation(
             cheapest_slot,
             start_timer_slot,
@@ -1734,12 +1773,14 @@ class MainWindow(Adw.ApplicationWindow):
             now,
         )
 
-        if presentation:
-            presentation["average_price_gbp"] = cheapest_slot["average_price_gbp"]
+        presentation["average_price_gbp"] = cheapest_slot["average_price_gbp"]
+        presentation["deadline"] = now.astimezone(UTC) + timedelta(hours=start_within_hours)
         comparison = None
-        if presentation and comparison_start is not None and comparison_start + timedelta(minutes=30) > now:
+        if comparison_start is not None and comparison_start + timedelta(minutes=30) > now:
             slot = build_fixed_start_price_window(prices, max(now, comparison_start), duration_hours)
             comparison = build_fixed_start_presentation(slot, cheapest_slot["average_price_gbp"], now)
+            if comparison:
+                comparison["outside_deadline"] = slot["end"] > presentation["deadline"]
         return presentation, comparison
 
     def _finish_plan_calculation(self, generation, presentation, comparison, comparison_start):
@@ -1758,6 +1799,12 @@ class MainWindow(Adw.ApplicationWindow):
         if not presentation:
             self.price_chart.set_highlight_range(None, None)
             self.plan_price_chart.set_highlight_range(None, None)
+            self.start_within_row.set_subtitle("")
+            if self.duration_spin_button.get_value() > self.start_within_spin_button.get_value_as_int():
+                message = "Shorten the run time or increase “Finish within” to fit the run."
+            else:
+                message = "Not enough price data for a complete run."
+            self.best_slot_message_row.set_title(message)
             was_visible = self.best_slot_message_row.get_visible()
             self.best_slot_start_time = None
             self.best_slot_end_time = None
@@ -1783,10 +1830,14 @@ class MainWindow(Adw.ApplicationWindow):
             best_slot_start_time,
             best_slot_end_time,
             presentation["highlight_label"],
+            deadline=presentation["deadline"],
         )
         if comparison_start is None and (not was_visible or self.best_slot_start_time != best_slot_start_time) and not self.plan_price_chart.has_focus():
             self._scroll_chart_to_time(best_slot_start_time)
 
+        deadline = presentation["deadline"].astimezone(UK_TIMEZONE)
+        self.start_within_row.set_subtitle(f"By {format_uk_time(deadline)} on {deadline:%a %d %b}")
+        self.best_slot_result_row.set_subtitle(presentation["best_window_dates"])
         self.best_slot_result_label.set_text(presentation["best_window_text"])
         self.timer_label.set_text(presentation["start_timer_text"])
         self.finish_time_label.set_text(presentation["finish_timer_text"])
@@ -1824,22 +1875,39 @@ class MainWindow(Adw.ApplicationWindow):
             presentation["highlight_start"],
             presentation["highlight_end"],
         )
-        self.comparison_window_label.set_text(presentation["window_text"])
-        self.comparison_price_label.set_text(presentation["average_price_text"])
-        self.comparison_delta_label.set_text(presentation["comparison_text"])
+        self.comparison_row.set_title(f"Selected run · {presentation['window_text']}")
+        detail = f"{presentation['average_price_text']} · {presentation['comparison_text']}"
+        if presentation["outside_deadline"]:
+            detail += " · Finishes after your deadline"
+        self.comparison_row.set_subtitle(detail)
         self.comparison_hint.set_visible(False)
-        for row in self.comparison_result_rows:
-            row.set_visible(True)
+        self._show_comparison()
+
+    def _show_comparison(self):
+        if not self.comparison_box.get_visible():
+            self.comparison_box.set_visible(True)
+            if self.plan_price_chart.get_mapped():
+                self.comparison_box.add_tick_callback(self._queue_comparison_scroll)
+
+    def _queue_comparison_scroll(self, box, _clock):
+        # A tick precedes layout. Scroll once after this frame's allocation.
+        GLib.idle_add(self._reveal_comparison)
+        return False
+
+    def _reveal_comparison(self):
+        if not self._closed and self.comparison_box.get_mapped():
+            self.plan_viewport.scroll_to(self.comparison_box)
+        return False
 
     def _clear_plan_comparison(self, message=None, show_instruction=False):
         self.plan_price_chart.set_comparison_range(None, None)
-        for row in self.comparison_result_rows:
-            row.set_visible(False)
-
-        if show_instruction:
-            message = "Select a half-hour to compare start times."
-        self.comparison_hint.set_text(message or "")
-        self.comparison_hint.set_visible(bool(message))
+        if message:
+            self.comparison_row.set_title(message)
+            self.comparison_row.set_subtitle("")
+            self._show_comparison()
+        else:
+            self.comparison_box.set_visible(False)
+        self.comparison_hint.set_visible(show_instruction)
 
     def _on_plan_viewport_changed(self, adjustment):
         # A result can arrive before the first allocation. Adjustment bounds
@@ -2370,14 +2438,13 @@ class MainWindow(Adw.ApplicationWindow):
             len(chart_prices),
         )
         self.price_chart.set_prices(chart_prices, current_index)
-        plan_chart_width = get_plan_chart_width(
-            self.get_width() or self.settings.get_int("window-width"),
-            get_content_margin(self.get_width() or self.settings.get_int("window-width")),
-        )
+        width = self.get_width() or self.settings.get_int("window-width")
+        plan_chart_width = get_plan_chart_width(width, get_content_margin(width))
         self.plan_price_chart.set_compact_mode(
             is_compact_width(plan_chart_width),
             plan_chart_width,
             len(chart_prices),
+            fit_forecast=get_plan_layout(width) == "expanded",
         )
         self.plan_price_chart.set_prices(chart_prices, current_index)
 
@@ -2700,12 +2767,6 @@ class MainWindow(Adw.ApplicationWindow):
         if chart_signature != self._usage_chart_signature:
             self._fade_widget_in(self.usage_chart_scroller)
             self._usage_chart_signature = chart_signature
-
-    def _get_price_data_signature(self, prices):
-        return tuple(
-            (price.get("valid_from"), price.get("price_gbp"))
-            for price in prices
-        )
 
     def _set_usage_empty_state(self, title, description):
         self._cancel_usage_loading_delay()

@@ -5,6 +5,7 @@ COMPACT_PRICE_WIDTH_THRESHOLD = 480
 COMPACT_PRICE_HEIGHT_THRESHOLD = 560
 REGULAR_PRICE_WIDTH_THRESHOLD = 640
 PLAN_WIDE_WIDTH_THRESHOLD = 1000
+PLAN_EXPANDED_WIDTH_THRESHOLD = 1200
 PLAN_PANE_WIDTH = 320
 PLAN_COLUMN_SPACING = 20
 USAGE_WIDE_WIDTH_THRESHOLD = 1000
@@ -25,13 +26,17 @@ def is_compact_width(width):
     return width > 0 and width < COMPACT_WIDTH_THRESHOLD
 
 
-def is_plan_wide_layout(width):
-    return width >= PLAN_WIDE_WIDTH_THRESHOLD
+def get_plan_layout(width):
+    if width >= PLAN_EXPANDED_WIDTH_THRESHOLD:
+        return "expanded"
+    if width >= PLAN_WIDE_WIDTH_THRESHOLD:
+        return "wide"
+    return "narrow"
 
 
 def get_plan_chart_width(width, content_margin):
     available_width = max(240, width - (2 * content_margin))
-    if not is_plan_wide_layout(width):
+    if get_plan_layout(width) != "wide":
         return available_width
 
     return max(320, available_width - PLAN_PANE_WIDTH - PLAN_COLUMN_SPACING)
@@ -85,11 +90,14 @@ def get_chart_slot_count(width):
     return MAX_CHART_SLOTS
 
 
-def get_chart_content_width(width, slot_count):
+def get_chart_content_width(width, slot_count, *, fit_forecast=False):
     if slot_count <= 0:
         slot_count = DEFAULT_CHART_SLOTS
 
-    if width >= 1100:
+    if fit_forecast:
+        # Use the regular target as a minimum so 96 slots fit a 1439px plot.
+        slot_width = REGULAR_CHART_SLOT_WIDTH
+    elif width >= 1100:
         slot_width = WIDE_CHART_SLOT_WIDTH
     elif is_compact_width(width):
         slot_width = COMPACT_CHART_SLOT_WIDTH

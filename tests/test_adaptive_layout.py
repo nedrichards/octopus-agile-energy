@@ -11,13 +11,13 @@ from ui.adaptive_layout import (
     get_chart_slot_count,
     get_content_margin,
     get_plan_chart_width,
+    get_plan_layout,
     get_price_summary_mode,
     get_time_label_interval,
     get_usage_chart_content_width,
     get_usage_chart_width,
     get_usage_details_max_width,
     is_compact_width,
-    is_plan_wide_layout,
     is_usage_details_wide_layout,
     is_usage_wide_layout,
 )
@@ -67,15 +67,17 @@ class AdaptiveLayoutTests(unittest.TestCase):
         self.assertEqual(get_price_summary_mode(700, 900), "regular")
         self.assertEqual(get_price_summary_mode(700, 520), "regular")
 
-    def test_plan_workspace_stacks_until_a_wide_window_is_available(self):
-        self.assertFalse(is_plan_wide_layout(700))
-        self.assertFalse(is_plan_wide_layout(999))
-        self.assertTrue(is_plan_wide_layout(1000))
-
-    def test_plan_chart_width_reserves_a_wide_planner_pane(self):
+    def test_plan_layout_uses_a_sidebar_only_at_intermediate_widths(self):
+        for width, mode in ((999, "narrow"), (1000, "wide"), (1199, "wide"), (1200, "expanded")):
+            self.assertEqual(get_plan_layout(width), mode)
         self.assertEqual(get_plan_chart_width(700, 20), 660)
         self.assertEqual(get_plan_chart_width(1000, 24), 612)
-        self.assertEqual(get_plan_chart_width(1280, 32), 876)
+        self.assertEqual(get_plan_chart_width(1280, 32), 1216)
+
+    def test_expanded_plan_fits_two_days_on_a_scaled_laptop_display(self):
+        width = get_plan_chart_width(1503, get_content_margin(1503))
+        self.assertEqual(width, 1439)
+        self.assertLessEqual(get_chart_content_width(width, 96, fit_forecast=True), width)
 
     def test_usage_layout_uses_equal_tracks_for_the_wide_workspace(self):
         self.assertFalse(is_usage_wide_layout(999))

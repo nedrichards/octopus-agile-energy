@@ -4,5 +4,9 @@ def format_gbp(value, decimals=2):
     return f"{sign}£{abs(rounded_value):.{decimals}f}"
 
 
-def format_unit_price_gbp(value, decimals=2):
-    return f"{format_gbp(value, decimals)}/kWh"
+def format_unit_price_gbp(value, decimals=None):
+    """Keep hundredths of a penny for rates, with at least two pound decimals."""
+    if decimals is not None:
+        return f"{format_gbp(value, decimals)}/kWh"
+    pounds, fraction = format_gbp(value, 4).split(".")
+    return f"{pounds}.{fraction[:2]}{fraction[2:].rstrip('0')}/kWh"

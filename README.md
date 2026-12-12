@@ -184,7 +184,13 @@ minutes spent in that interval. For example, a one-hour run from 15:20 uses
 10 minutes at the 15:00 rate, 30 at the 15:30 rate and 20 at the 16:00 rate.
 Ties favour the earliest start.
 
+On wider screens, Plan puts the controls and results above the full-width
+chart. A dashed line marks the deadline when it falls inside the forecast.
+
 Select a half-hour on the chart to compare that start with the cheapest run.
+You can also select times in the shaded area after the deadline.
+Plan flags runs that would finish late. Press Escape while
+the chart has focus or use the clear button to dismiss the comparison.
 For appliances with whole-hour timers, Plan shows how long to delay the start
 or finish, the resulting times and any price difference.
 

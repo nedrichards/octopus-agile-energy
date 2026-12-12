@@ -18,7 +18,11 @@ class PriceFormattingTests(unittest.TestCase):
         self.assertEqual(format_gbp(-12.4, decimals=0), "-£12")
 
     def test_format_unit_price_gbp_adds_kwh_suffix(self):
-        self.assertEqual(format_unit_price_gbp(-0.061), "-£0.06/kWh")
+        self.assertEqual(format_unit_price_gbp(-0.061), "-£0.061/kWh")
+        self.assertEqual(format_unit_price_gbp(-0.0001), "-£0.0001/kWh")
+        self.assertEqual(format_unit_price_gbp(0.1999), "£0.1999/kWh")
+        self.assertEqual(format_unit_price_gbp(0.20), "£0.20/kWh")
+        self.assertEqual(format_unit_price_gbp(-0.00001), "£0.00/kWh")
 
 
 if __name__ == "__main__":

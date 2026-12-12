@@ -382,13 +382,6 @@ class PlanWorkspaceTests(unittest.TestCase):
         self.assertIs(window.plan_comparison_start_time, selected_time)
         window._update_plan_comparison.assert_called_once_with()
 
-    def test_window_size_notification_remeasures_the_adaptive_layout(self):
-        window = SimpleNamespace(_queue_adaptive_layout=Mock())
-
-        MainWindow.on_window_width_changed(window, None, None)
-
-        window._queue_adaptive_layout.assert_called_once_with()
-
 
 class UsageRefreshTests(unittest.TestCase):
     def test_long_usage_ranges_select_the_requested_number_of_months(self):

@@ -58,6 +58,8 @@ class PriceChartWidget(Gtk.Overlay):
         self.highlight_start_time = None
         self.highlight_end_time = None
         self.highlight_label = None
+        self.deadline = None
+        self.expanded_plan = False
         self.comparison_start_time = None
         self.comparison_end_time = None
         self.slot_count = 0
@@ -127,14 +129,16 @@ class PriceChartWidget(Gtk.Overlay):
     def _queue_interaction_draw(self):
         self._interaction_area.queue_draw()
 
-    def set_compact_mode(self, compact, width, slot_count=0):
+    def set_compact_mode(self, compact, width, slot_count=0, *, fit_forecast=False):
         # Leave space for the currency sign and negative rates at the user's text size.
-        tick_width, _ = self._layout_size(self._create_text_layout(format_gbp(-0.88), scale=0.9))
+        tick_width, tick_height = self._layout_size(self._create_text_layout(format_gbp(-0.88), scale=0.9))
         margin_left = tick_width + 12
         margin_right = 10 if compact else 15
         margin_top = 16 if compact else 20
+        if fit_forecast:
+            margin_top += tick_height + 12
         margin_bottom = 26 if compact else 30
-        content_width = get_chart_content_width(width, slot_count)
+        content_width = get_chart_content_width(width, slot_count, fit_forecast=fit_forecast)
         content_height = self._get_scaled_chart_height(width)
         layout_signature = (
             compact,
@@ -151,6 +155,7 @@ class PriceChartWidget(Gtk.Overlay):
 
         self._layout_signature = layout_signature
         self.compact = compact
+        self.expanded_plan = fit_forecast
         self.slot_count = slot_count
         self.margin_left = margin_left
         self.margin_right = margin_right
@@ -204,15 +209,18 @@ class PriceChartWidget(Gtk.Overlay):
         self._update_accessible_summary()
         self._queue_static_draw()
 
-    def set_highlight_range(self, start_time, end_time, label=None):
+    def set_highlight_range(self, start_time, end_time, label=None, *, deadline=None):
         """
         Sets the time range to highlight on the chart.
         """
-        if (start_time, end_time, label) == (self.highlight_start_time, self.highlight_end_time, self.highlight_label):
+        if (start_time, end_time, label, deadline) == (
+            self.highlight_start_time, self.highlight_end_time, self.highlight_label, self.deadline
+        ):
             return
         self.highlight_start_time = start_time
         self.highlight_end_time = end_time
         self.highlight_label = label
+        self.deadline = deadline
         self._update_accessible_summary()
         self._queue_static_draw()
 
@@ -265,6 +273,14 @@ class PriceChartWidget(Gtk.Overlay):
         if parent_window and hasattr(parent_window, 'on_chart_click'):
             parent_window.on_chart_click(self, index)
 
+    def clear_selection(self):
+        if 0 <= self.selected_index < len(self.slot_energies) and self.selected_index != self.hovered_index:
+            self.slot_energies[self.selected_index] = 0.0
+            self._active_energy_indices.discard(self.selected_index)
+        self.selected_index = -1
+        self._update_accessible_summary()
+        self._queue_interaction_draw()
+
     def _selection_base_index(self):
         if 0 <= self.selected_index < len(self.prices):
             return self.selected_index
@@ -309,7 +325,7 @@ class PriceChartWidget(Gtk.Overlay):
         )
 
         if 0 <= self.selected_index < len(self.prices):
-            description = self._build_accessible_slot_summary(self.selected_index)
+            description = values[-1]
         else:
             description = (
                 "Upcoming electricity prices. Use the left and right arrow keys "
@@ -325,6 +341,8 @@ class PriceChartWidget(Gtk.Overlay):
                 )
                 description += f" Compared range: {comparison_range}."
 
+        if self.deadline:
+            description += f" Finish by {format_uk_time(self.deadline)} on {self.deadline.astimezone(UK_TIMEZONE):%a %d %b}."
         values[1] = description
         self.update_property(properties, values)
 
@@ -522,6 +540,14 @@ class PriceChartWidget(Gtk.Overlay):
         if not self.prices:
             return False
 
+        if keyval == Gdk.KEY_Escape and self.selected_index >= 0:
+            window = self.get_ancestor(Gtk.Window)
+            if self is getattr(window, "plan_price_chart", None):
+                window.on_clear_comparison(None)
+            else:
+                self.clear_selection()
+            return True
+
         base_index = self._selection_base_index()
         if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left, Gdk.KEY_h):
             self._select_index(base_index - 1)
@@ -625,6 +651,12 @@ class PriceChartWidget(Gtk.Overlay):
 
         highlight_x_start, highlight_x_end = range_bounds(self.highlight_start_time, self.highlight_end_time)
         comparison_x_start, comparison_x_end = range_bounds(self.comparison_start_time, self.comparison_end_time)
+        deadline_x = None
+        if self.expanded_plan and self.deadline:
+            # Keep a partial final half-hour at its exact position, even across gaps.
+            offset = (self.deadline - origin).total_seconds() / 1800
+            if 0 < offset <= self._span:
+                deadline_x = self.margin_left + offset * slot_width
         points = []
         slot_bounds = []
         min_index = self._min_price_index
@@ -657,6 +689,7 @@ class PriceChartWidget(Gtk.Overlay):
             "comparison_x_start": comparison_x_start,
             "comparison_x_end": comparison_x_end,
             "day_transitions": day_transitions,
+            "deadline_x": deadline_x,
             "min_index": min_index,
             "max_index": max_index,
         }
@@ -676,6 +709,9 @@ class PriceChartWidget(Gtk.Overlay):
         slot_bounds = geometry["slot_bounds"]
         style_context = self.get_style_context()
         fg_color = style_context.get_color()
+
+        if geometry["deadline_x"] is not None:
+            self._draw_deadline(cr, fg_color, geometry["deadline_x"], chart_width, chart_height)
 
         ideal_step = price_range / 5
         if ideal_step > 0:
@@ -772,7 +808,7 @@ class PriceChartWidget(Gtk.Overlay):
             cr.line_to(round(current_x) + 0.5, self.margin_top + chart_height)
             cr.stroke()
 
-        self._draw_highlight_label(
+        highlight_bounds = self._draw_highlight_label(
             cr,
             fg_color,
             geometry["highlight_x_start"],
@@ -791,8 +827,15 @@ class PriceChartWidget(Gtk.Overlay):
 
             # Day label
             day_layout = self._create_text_layout(day_label, scale=0.9)
+            day_width, _ = self._layout_size(day_layout)
+            day_x = min(day_transition_x + 5, width - day_width - 5)
+            day_y = self.margin_top + 4
+            if highlight_bounds:
+                left, right, bottom = highlight_bounds
+                if day_x < right + 4 and day_x + day_width > left - 4:
+                    day_y = bottom + 4
             cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.5)
-            self._draw_layout(cr, day_layout, day_transition_x + 5, self.margin_top + 4)
+            self._draw_layout(cr, day_layout, day_x, day_y)
 
         cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.5)
         time_label_scale = 0.82 if is_compact_width(width) else 0.9
@@ -803,7 +846,7 @@ class PriceChartWidget(Gtk.Overlay):
                 time_layout = self._create_text_layout(time_str, scale=time_label_scale)
                 time_width, time_height = self._layout_size(time_layout)
                 bar_x_center = self.margin_left + ((self._offsets[i] + 0.5) * chart_width) / self._span
-                text_x = round(bar_x_center - time_width / 2)
+                text_x = min(round(bar_x_center - time_width / 2), width - time_width - 4)
                 text_y = height - time_height - 4
                 self._draw_layout(cr, time_layout, text_x, text_y)
 
@@ -898,9 +941,26 @@ class PriceChartWidget(Gtk.Overlay):
                 points[active_index],
                 min_index,
                 max_index,
-                geometry["chart_width"],
                 width,
             )
+
+    def _draw_deadline(self, cr, fg_color, x, chart_width, chart_height):
+        right = self.margin_left + chart_width
+        label = self._create_text_layout(f"Finish by {format_uk_time(self.deadline)}", scale=0.9)
+        width, height = self._layout_size(label)
+        label_x = max(self.margin_left, min(x - width / 2, right - width))
+        cr.save()
+        cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.045)
+        cr.rectangle(x, self.margin_top, right - x, chart_height)
+        cr.fill()
+        cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.7)
+        self._draw_layout(cr, label, label_x, 10)
+        cr.set_line_width(1)
+        cr.set_dash([5, 4])
+        cr.move_to(round(x) + 0.5, 14 + height)
+        cr.line_to(round(x) + 0.5, self.margin_top + chart_height)
+        cr.stroke()
+        cr.restore()
 
     def _draw_highlight_label(self, cr, fg_color, highlight_x_start, highlight_x_end, width):
         if not self.highlight_label or highlight_x_start is None or highlight_x_end is None:
@@ -931,6 +991,7 @@ class PriceChartWidget(Gtk.Overlay):
         cr.set_source_rgba(text_color, text_color, text_color, 0.95)
         self._draw_layout(cr, label_layout, label_x + padding_x, label_y + padding_y)
         cr.restore()
+        return label_x, label_x + label_width, label_y + label_height
 
     def _draw_highlight_range(self, cr, fg_color, highlight_x_start, highlight_x_end, chart_height):
         if highlight_x_start is None or highlight_x_end is None:
@@ -1123,7 +1184,6 @@ class PriceChartWidget(Gtk.Overlay):
         point,
         min_index,
         max_index,
-        chart_width,
         width,
     ):
         price_data = self.prices[index]
@@ -1155,18 +1215,16 @@ class PriceChartWidget(Gtk.Overlay):
         padding_x = 9
         padding_y = 7
         line_gap = 3
-        flyout_width = min(
-            max(line_width for line_width, _line_height in line_metrics) + padding_x * 2,
-            max(150, min(210, chart_width - 12)),
-        )
         viewport_left, viewport_right = self._get_visible_horizontal_bounds(width)
-        flyout_width = min(flyout_width, max(1, viewport_right - viewport_left - 16))
-        max_line_width = max(1, flyout_width - padding_x * 2)
-        line_layouts = [
-            self._create_text_layout(line, scale=scale, weight=weight, max_width=max_line_width)
-            for line, scale, weight in line_specs
-        ]
-        line_metrics = [self._layout_size(layout) for layout in line_layouts]
+        max_line_width = max(1, int(viewport_right - viewport_left) - 16 - padding_x * 2)
+        natural_width = max(line_width for line_width, _ in line_metrics)
+        flyout_width = min(natural_width, max_line_width) + padding_x * 2
+        if natural_width > max_line_width:
+            line_layouts = [
+                self._create_text_layout(line, scale=scale, weight=weight, max_width=max_line_width)
+                for line, scale, weight in line_specs
+            ]
+            line_metrics = [self._layout_size(layout) for layout in line_layouts]
         text_height = sum(line_height for _line_width, line_height in line_metrics) + line_gap * (len(lines) - 1)
         flyout_height = text_height + padding_y * 2 + 2
         point_x, point_y = point

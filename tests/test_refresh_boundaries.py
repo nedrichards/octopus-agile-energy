@@ -13,6 +13,7 @@ from src.price_logic import (
     active_product,
     current_rate_record,
     find_cheapest_slot,
+    find_cheapest_timer_slot,
     infer_tariff_type_from_code,
     normalize_forecast,
 )
@@ -60,6 +61,27 @@ class PlanBoundaries(unittest.TestCase):
         self.assertEqual(view["start_timer_text"], "now")
         self.assertEqual(view["average_price_text"], selection["average_price_text"])
         self.assertEqual(selection["highlight_start"], now)
+
+    def test_comparisons_distinguish_the_deadline_and_support_later_starts(self):
+        prices = forecast([0.10, 0.10, 0.10, 0.10, 0.05])
+        _, at_limit = MainWindow._build_plan_presentation(prices, START, 1, 2, START + 2 * STEP)
+        _, later = MainWindow._build_plan_presentation(prices, START, 1, 2, START + 3 * STEP)
+        self.assertFalse(at_limit["outside_deadline"])
+        self.assertTrue(later["outside_deadline"])
+        self.assertEqual(later["comparison_text"], "2.5p/kWh less")
+
+    def test_timer_searches_only_distinct_sets_of_windows(self):
+        prices = forecast([0.15] * 6)
+        with patch("src.ui.main_window.calculate_cheapest_timer_slot", wraps=find_cheapest_timer_slot) as timer:
+            self.assertEqual(MainWindow._build_plan_presentation(prices[:1], START, 1, 2, None), (None, None))
+            timer.assert_not_called()
+            view, _ = MainWindow._build_plan_presentation(prices, START, 1, 2, None)
+            timer.assert_called_once()
+            self.assertEqual(view["start_timer_text"], "now")
+            self.assertEqual(view["finish_timer_text"], "1h")
+            timer.reset_mock()
+            MainWindow._build_plan_presentation(prices, START, 1.5, 2, None)
+            self.assertEqual(timer.call_count, 2)
 
     def test_last_possible_start_can_beat_every_half_hour_boundary(self):
         for start in (START, datetime(2026, 10, 25, tzinfo=UTC)):

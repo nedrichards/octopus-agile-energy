@@ -46,6 +46,12 @@
             <property name="accelerator">Home End</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes">Clear Chart Selection</property>
+            <property name="accelerator">Escape</property>
+          </object>
+        </child>
       </object>
     </child>
   </object>

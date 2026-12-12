@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from find_cheapest_presentation import (
     build_find_cheapest_presentation,
     build_fixed_start_presentation,
+    format_duration,
     format_time_window,
 )
 from price_fixtures import AGILE_REGION_A_2025_05_25_PENCE, historical_agile_prices
@@ -34,6 +35,17 @@ def utc_process_timezone():
 
 
 class FindCheapestPresentationTests(unittest.TestCase):
+    def test_half_hour_run_omits_zero_hours(self):
+        self.assertEqual(format_duration(0.5), "30m")
+
+    def test_best_window_shows_both_local_dates_for_an_overnight_run(self):
+        start = datetime(2025, 5, 25, 22, 30, tzinfo=UTC)
+        end = datetime(2025, 5, 25, 23, 30, tzinfo=UTC)
+        slot = {"start": start, "end": end, "average_price_gbp": 0.12}
+        view = build_find_cheapest_presentation(slot, None, None, 1, start)
+        self.assertEqual(view["best_window_text"], "Now · 23:30-00:30")
+        self.assertEqual(view["best_window_dates"], "Sun 25 May – Mon 26 May")
+
     def test_repeated_autumn_window_is_unambiguous(self):
         start = datetime(2025, 10, 26, 0, 0, tzinfo=UTC)
         end = datetime(2025, 10, 26, 1, 0, tzinfo=UTC)
@@ -54,7 +66,7 @@ class FindCheapestPresentationTests(unittest.TestCase):
             presentation = build_fixed_start_presentation(slot, 0.142)
 
         self.assertEqual(presentation["window_text"], "16:00-17:30")
-        self.assertEqual(presentation["average_price_text"], "£0.17/kWh")
+        self.assertEqual(presentation["average_price_text"], "£0.173/kWh")
         self.assertEqual(presentation["comparison_text"], "3.1p/kWh more")
 
     def test_fixed_start_comparison_can_be_cheaper_outside_search_window(self):
@@ -92,16 +104,16 @@ class FindCheapestPresentationTests(unittest.TestCase):
 
         self.assertEqual(presentation["highlight_label"], "Best 3h 30m")
         self.assertEqual(presentation["best_window_text"], "12:00-15:30")
-        self.assertEqual(presentation["average_price_text"], "-£0.06/kWh")
+        self.assertEqual(presentation["average_price_text"], "-£0.0614/kWh")
         self.assertEqual(presentation["start_timer_text"], "1h")
         self.assertEqual(
             presentation["start_timer_detail"],
-            "12:17-15:47 · -£0.06/kWh",
+            "12:17-15:47 · -£0.0614/kWh",
         )
         self.assertEqual(presentation["finish_timer_text"], "4h")
         self.assertEqual(
             presentation["finish_timer_detail"],
-            "11:47-15:17 · -£0.06/kWh · +0.2p/kWh",
+            "11:47-15:17 · -£0.0597/kWh · +0.17p/kWh",
         )
 
     def test_returns_none_without_a_cheapest_slot(self):

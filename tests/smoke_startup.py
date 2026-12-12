@@ -67,7 +67,7 @@ def smoke(resource_path):
                     window._load_usage_dashboard_background(window._usage_analysis_generation, "synthetic", "", prices, None)
                 if width > 1024:
                     # Broadway defaults to a 1024px display.
-                    window.set_size_request(width, 320)
+                    window.set_size_request(width, 1002)
                 window.present()
                 for view in ("prices", "plan", "usage"):
                     window.show_main_view(view)
@@ -134,6 +134,17 @@ def smoke(resource_path):
                         # A late result must remain visible when the viewport narrows.
                         chart = window.plan_price_chart
                         adjustment = window.plan_chart_scroller.get_hadjustment()
+                        expected_layout = {390: "narrow", 1024: "wide", 1503: "expanded"}[width]
+                        assert window.plan_layout_view.get_layout_name() == expected_layout
+                        if width == 1503:
+                            assert chart.get_width() == 1439 and chart.get_height() > 550
+                            assert adjustment.get_upper() == adjustment.get_page_size()
+                            vertical = window.plan_viewport.get_vadjustment()
+                            assert vertical.get_upper() == vertical.get_page_size()
+                            assert chart.deadline and window.start_within_row.get_subtitle()
+                            geo = chart._get_chart_geometry(chart.get_width(), chart.get_height())
+                            slots = (chart.deadline - chart.prices[0]["valid_from"]).total_seconds() / 1800
+                            assert abs(geo["deadline_x"] - chart.margin_left - slots * geo["chart_width"] / chart._span) < 0.01
                         chart.set_highlight_range(window.chart_prices[-1]["valid_from"], window.chart_prices[-1]["valid_to"])
                         adjustment.set_value(0)
                         adjustment.emit("changed")
@@ -143,12 +154,46 @@ def smoke(resource_path):
                             GLib.MainContext.default().iteration(False)
                             time.sleep(0.005)
                         assert adjustment.get_value() <= x < adjustment.get_value() + adjustment.get_page_size()
+                        assert chart.on_key_pressed(None, Gdk.KEY_Home, 0, 0)
+                        assert window.plan_comparison_start_time is not None
+                        if width in (390, 1503):
+                            end = time.monotonic() + 3
+                            while not window.comparison_box.get_height() and time.monotonic() < end:
+                                context.iteration(False)
+                                time.sleep(0.005)
+                            assert window.comparison_box.get_mapped() and window.comparison_row.get_title()
+                        if width == 1503:
+                            assert chart.grab_focus() and chart.has_focus()
+                            selection = window.plan_comparison_start_time
+                            for target, layout in ((390, "narrow"), (1503, "expanded")):
+                                large = target == 1503
+                                window.set_size_request(1503 if large else 320, 1002 if large else 320)
+                                window.set_default_size(target, 1002 if large else 700)
+                                end = time.monotonic() + 4
+                                while time.monotonic() < end:
+                                    while context.pending() and time.monotonic() < end:
+                                        context.iteration(False)
+                                    if (window.get_width() == target
+                                            and window.plan_layout_view.get_layout_name() == layout
+                                            and chart.get_mapped() and chart.has_focus()
+                                            and window.comparison_box.get_mapped()):
+                                        break
+                                    time.sleep(0.005)
+                                else:
+                                    raise AssertionError((target, window.get_width(), window.get_focus(),
+                                                          chart.get_mapped(), window.plan_layout_view.get_layout_name()))
+                                assert window.plan_comparison_start_time == selection and chart.selected_index == 0
+                        assert chart.on_key_pressed(None, Gdk.KEY_Escape, 0, 0)
+                        assert window.plan_comparison_start_time is None and chart.selected_index == -1
+                        assert not window.comparison_box.get_visible()
                         spin = window.duration_spin_button
                         initial = spin.get_value()
                         assert spin.on_key_pressed(None, Gdk.KEY_Home, 0, 0)
                         assert not spin.minus_button.get_sensitive()
                         assert spin.on_key_pressed(None, Gdk.KEY_End, 0, 0)
                         assert not spin.plus_button.get_sensitive()
+                        assert window.best_slot_start_time is None and window._plan_timer_id is None
+                        assert "Finish within" in window.best_slot_message_row.get_title()
                         spin.set_value(initial)
 
                 if width == 390:

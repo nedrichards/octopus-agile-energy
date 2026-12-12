@@ -5,6 +5,8 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gdk, GObject, Gtk
 
+from ..find_cheapest_presentation import format_duration
+
 
 class CustomSpinButton(Gtk.Box):
     __gsignals__: ClassVar[dict[str, tuple]] = {
@@ -120,13 +122,7 @@ class CustomSpinButton(Gtk.Box):
             self.emit('value-changed')
 
     def update_label(self):
-        hours = int(self._value)
-        minutes = round((self._value - hours) * 60)
-        if minutes == 0:
-            value_text = f"{hours}h"
-        else:
-            value_text = f"{hours}h {minutes}m"
-
+        value_text = format_duration(self._value)
         self.minus_button.set_sensitive(self._value > self.min_val)
         self.plus_button.set_sensitive(self._value < self.max_val)
         self.label.set_text(value_text)
