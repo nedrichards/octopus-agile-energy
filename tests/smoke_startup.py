@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,12 +16,14 @@ def smoke(resource_path):
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gio, GLib, Gtk
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from src.ui.main_window import MainWindow
     from src.ui.preferences_window import PreferencesDialog
     from src.ui.setup_window import SetupWindow
+    from src.ui.styles import get_css
+    from src.usage_history import merge_usage_history
 
     invalid_tab = subprocess.run(
         [sys.executable, "-m", "src.main", "--tab=invalid"],
@@ -35,31 +38,97 @@ def smoke(resource_path):
     application = Adw.Application(application_id="com.example.AgileRatesStartupSmoke",
                                   flags=Gio.ApplicationFlags.NON_UNIQUE)
     application.register(None)
+    css = Gtk.CssProvider.new()
+    css.load_from_string(get_css())
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     errors = []
-    sys.excepthook = lambda *error: errors.append(error)
+    sys.excepthook = lambda *error: (errors.append(error), sys.__excepthook__(*error))
 
     # Exercise real widget construction and layout without any service workers.
     with patch.object(MainWindow, "refresh_price"), \
             patch.object(MainWindow, "refresh_usage_history_background"), \
             patch.object(MainWindow, "_update_usage_insights"), \
-            patch.object(MainWindow, "find_cheapest_slot"):
-        window = MainWindow(application=application, initial_main_view="usage")
-        try:
-            window.present()
-            for width in (390, 1100):
-                window.set_default_size(width, 700)
+            patch("src.ui.main_window.get_api_key", return_value="synthetic"), \
+            patch.object(MainWindow, "_refresh_standing_charge_background"):
+
+        for width in (390, 1024):
+            settings.set_int("window-width", width)
+            window = MainWindow(application=application, initial_main_view="usage")
+            try:
+                start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+                step = timedelta(minutes=30)
+                samples = [{"interval_start": (start - i * step).isoformat(), "consumption": 0.2}
+                           for i in range(1, 48 * 31) if not 48 * 7 <= i <= 48 * 9]
+                data = merge_usage_history(None, samples, [], start)
+                prices = [{"valid_from": start + i * step, "valid_to": start + (i + 1) * step,
+                           "price_gbp": (i % 20 - 3) / 100} for i in range(150) if i != 54]
+                window._apply_processed_prices(prices, window._fetch_generation, start)
+                with patch.object(window, "_get_usage_cache", return_value=(data, 1)):
+                    window._load_usage_dashboard_background(window._usage_analysis_generation, "synthetic", "", prices, None)
+                window.present()
                 for view in ("prices", "plan", "usage"):
                     window.show_main_view(view)
-                    end = time.monotonic() + 0.3
+                    end = time.monotonic() + 1.5
                     while time.monotonic() < end:
+                        if (window.main_view_stack.get_visible_child().get_mapped()
+                                and (view != "plan" or window.best_slot_start_time)
+                                and window.get_width() > 0 and window.price_chart.get_width() > 0):
+                            break
                         GLib.MainContext.default().iteration(False)
                         time.sleep(0.005)
                     assert window.main_view_stack.get_visible_child_name() == view
                     assert window.main_view_stack.get_visible_child().get_mapped(), view
                     assert not errors, errors
-            print("GTK startup and all three workspaces passed at narrow and wide sizes")
-        finally:
-            window.destroy()
+                    assert (window.get_width() <= width if width == 390 else window.get_width() >= 1000), (view, width, window.get_width())
+                    if view == "prices":
+                        chart = window.price_chart
+                        chart.set_compact_mode(True, width, 60)
+                        chart.set_prices(prices[:60], 0)
+                        chart.set_highlight_range(start + step / 2, start + 2.5 * step)
+                        end = time.monotonic() + 0.15
+                        while time.monotonic() < end:
+                            GLib.MainContext.default().iteration(False)
+                            time.sleep(0.005)
+                        geo = chart._get_chart_geometry(chart.get_width(), chart.get_height())
+                        assert geo["highlight_x_start"] == geo["points"][0][0]
+                        assert chart._span == 61
+                        for key, index in ((Gdk.KEY_End, 59), (Gdk.KEY_Left, 58), (Gdk.KEY_Home, 0)):
+                            assert chart.on_key_pressed(None, key, 0, 0)
+                            adjustment = window.chart_scroller.get_hadjustment()
+                            x = chart.get_bar_start_x(index)
+                            left = adjustment.get_value()
+                            assert left <= x < left + adjustment.get_page_size(), (left, x, adjustment.get_page_size())
+                    elif view == "usage":
+                        assert window.usage_state_stack.get_visible_child_name() == "content"
+                        assert None in window.usage_chart_points
+                        window.usage_period_box.set_selected(1)
+                        window.usage_period_box.set_selected(0)
+                    else:
+                        assert window.best_slot_start_time
+
+                # Exercise an actual one-shot clock callback and re-arm it.
+                window._next_price_refresh_at = datetime.now(UTC) + timedelta(milliseconds=100)
+                with patch.object(window, "_on_data_fetch_timer") as due:
+                    window.schedule_next_ui_update()
+                    deadline = time.monotonic() + 2
+                    while not due.called and time.monotonic() < deadline:
+                        GLib.MainContext.default().iteration(False)
+                        time.sleep(0.005)
+                    assert due.called and window._ui_update_timer_id
+                prior = window._fetch_generation
+                settings.set_string("selected-tariff-code", f"E-1R-AGILE-SMOKE-{width}-A")
+                assert not window.all_prices and window.best_slot_start_time is None
+                window._apply_processed_prices(prices, prior, start)
+                assert not window.price_chart.prices and not window.plan_price_chart.prices
+                window._show_error_if_current("Offline", window._fetch_generation, True)
+                assert window.current_price_data is None
+                window._show_price_setup_issue("Check tariff", "Choose another tariff")
+                window.update_current_price()
+                assert window.price_summary_title == "Check tariff"
+                assert not errors, errors
+                print(f"GTK startup and populated workspaces passed at {window.get_width()} pixels")
+            finally:
+                window.destroy()
 
     with patch.object(PreferencesDialog, "load_tariffs_and_regions"), \
             patch("src.ui.preferences_window.get_api_key_async"):
@@ -103,6 +172,18 @@ def smoke(resource_path):
     preferences.region_row.set_selected(preferences.all_regions.index(preferences.REGION_CODE_TO_NAME["_C"]))
     assert settings.get_string("selected-tariff-code") == ""
 
+    with patch.object(SetupWindow, "load_tariffs_and_regions") as load, patch("src.ui.setup_window.get_api_key_async") as lookup:
+        saved = settings.get_string("selected-tariff-code")
+        draft = MainWindow._draft_settings()
+        setup = SetupWindow(settings=draft, parent=None)
+        load.assert_not_called()
+        setup._show_manual_page(None)
+        setup._apply_tariff_data(catalogue, setup._load_generation)
+        setup.on_back_clicked(None)
+        lookup.assert_not_called()
+        setup.on_close_request(setup)
+        setup.destroy()
+        assert settings.get_string("selected-tariff-code") == saved
     settings.set_string("selected-region-code", "")
     settings.set_string("selected-tariff-code", "E-1R-AGILE-HISTORIC-B")
     with patch.object(SetupWindow, "load_tariffs_and_regions"), patch("src.ui.setup_window.get_api_key_async"):
