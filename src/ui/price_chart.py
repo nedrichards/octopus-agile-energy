@@ -770,6 +770,23 @@ class PriceChartWidget(Gtk.Overlay):
             chart_height,
         )
 
+        # Keep the forecast visible for comparisons, but reserve the colour
+        # bands and area fill for time that falls inside the deadline.
+        deadline_x = geometry["deadline_x"]
+        cr.save()
+        if deadline_x is not None:
+            cr.save()
+            cr.rectangle(deadline_x, 0, width - deadline_x, height)
+            cr.clip()
+            cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.45)
+            cr.set_line_width(2)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            self._trace_segments(cr, points, chart_width)
+            cr.stroke()
+            cr.restore()
+            cr.rectangle(0, 0, deadline_x, height)
+            cr.clip()
+
         # One silhouette avoids hairline gaps between adjacent slot fills.
         self._draw_price_area_fill(cr, price_source, 0.035, points, chart_zero_y, chart_width)
         if 0 <= self.current_price_index < len(points):
@@ -786,21 +803,17 @@ class PriceChartWidget(Gtk.Overlay):
             )
 
         if len(points) > 1:
-            cr.save()
             cr.set_line_join(cairo.LINE_JOIN_ROUND)
             cr.set_line_cap(cairo.LINE_CAP_ROUND)
 
             cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.18)
             cr.set_line_width(4.6 if not self.compact else 4.0)
             self._trace_segments(cr, points, chart_width)
-            cr.stroke()
-
+            cr.stroke_preserve()
             cr.set_line_width(2.6 if not self.compact else 2.25)
             cr.set_source(price_source)
-            self._trace_segments(cr, points, chart_width)
             cr.stroke()
-
-            cr.restore()
+        cr.restore()
 
         if 0 <= self.current_price_index < len(points):
             current_x, _current_y = points[self.current_price_index]
@@ -913,13 +926,16 @@ class PriceChartWidget(Gtk.Overlay):
                 continue
             if feature_label == "Peak" and min_index == max_index:
                 continue
+            active = feature_index in (self.hovered_index, self.selected_index)
+            if not active and geometry["deadline_x"] is not None and points[feature_index][0] >= geometry["deadline_x"]:
+                continue
             self._draw_feature_blob(
                 cr,
                 price_colors,
                 points[feature_index][0],
                 points[feature_index][1],
                 self.prices[feature_index]['price_gbp'],
-                feature_index in (self.hovered_index, self.selected_index),
+                active,
             )
 
         if 0 <= self.current_price_index < len(points):
@@ -952,9 +968,6 @@ class PriceChartWidget(Gtk.Overlay):
         width, height = self._layout_size(label)
         label_x = max(self.margin_left, min(x - width / 2, right - width))
         cr.save()
-        cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.045)
-        cr.rectangle(x, self.margin_top, right - x, chart_height)
-        cr.fill()
         cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.7)
         self._draw_layout(cr, label, label_x, 10)
         cr.set_line_width(1)
@@ -1300,6 +1313,8 @@ class PriceChartWidget(Gtk.Overlay):
             if in_highlight:
                 return self.highlight_label or "Current cheapest slot"
             return "Current slot"
+        if self.deadline and valid_from >= self.deadline:
+            return "After the finish deadline"
         if min_index == max_index and index == min_index:
             return "Flat visible price"
         if index == min_index:

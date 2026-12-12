@@ -17,7 +17,7 @@ if find_program('gtk4-broadwayd', required: false).found()
     find_program('dbus-run-session'),
     args: [py_install.full_path(), meson.current_source_dir() / 'smoke_startup.py',
            meson.project_build_root() / 'src/octopusagile.gresource'],
-    timeout: 30,
+    timeout: 90,
   )
 elif get_option('prefix') == '/app'
   error('The Flatpak SDK must provide gtk4-broadwayd for the GTK startup gate')

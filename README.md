@@ -188,7 +188,7 @@ On wider screens, Plan puts the controls and results above the full-width
 chart. A dashed line marks the deadline when it falls inside the forecast.
 
 Select a half-hour on the chart to compare that start with the cheapest run.
-You can also select times in the shaded area after the deadline.
+The grey line after the deadline remains available for comparison.
 Plan flags runs that would finish late. Press Escape while
 the chart has focus or use the clear button to dismiss the comparison.
 For appliances with whole-hour timers, Plan shows how long to delay the start

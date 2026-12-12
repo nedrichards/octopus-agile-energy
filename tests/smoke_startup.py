@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 
 def smoke(resource_path):
+    import cairo
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -41,6 +42,8 @@ def smoke(resource_path):
     css = Gtk.CssProvider.new()
     css.load_from_string(get_css())
     Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    # Broadway can take several frames to remap the view on a busy builder.
+    layout_timeout = 15
     errors = []
     sys.excepthook = lambda *error: (errors.append(error), sys.__excepthook__(*error))
 
@@ -75,7 +78,7 @@ def smoke(resource_path):
                     # particularly on Broadway without a connected browser.
                     plot = {"prices": window.price_chart, "plan": window.plan_price_chart,
                             "usage": window.usage_chart_area}[view]
-                    end = time.monotonic() + 4
+                    end = time.monotonic() + layout_timeout
                     context = GLib.MainContext.default()
                     while time.monotonic() < end:
                         while context.pending() and time.monotonic() < end:
@@ -149,6 +152,18 @@ def smoke(resource_path):
                             geo = chart._get_chart_geometry(chart.get_width(), chart.get_height())
                             slots = (chart.deadline - chart.prices[0]["valid_from"]).total_seconds() / 1800
                             assert abs(geo["deadline_x"] - chart.margin_left - slots * geo["chart_width"] / chart._span) < 0.01
+                            # Past the deadline the trace stays visible, without a full-height wash.
+                            surface = cairo.ImageSurface(cairo.FORMAT_A8, chart.get_width(), chart.get_height())
+                            chart._draw_static_chart(None, cairo.Context(surface), chart.get_width(), chart.get_height())
+                            surface.flush()
+                            x = int(geo["points"][-2][0])
+                            assert x > geo["deadline_x"]
+                            column = surface.get_data()[x::surface.get_stride()]
+                            alpha = column[chart.margin_top:chart.margin_top + geo["chart_height"]]
+                            assert min(alpha) == 0  # untouched chart background
+                            y = int(geo["points"][-2][1])
+                            assert 60 < max(column[y - 2:y + 3]) < 255  # above grid opacity, below full colour
+                            assert "After the finish deadline" in chart._build_accessible_slot_summary(len(chart.prices) - 2)
                         chart.set_highlight_range(window.chart_prices[-1]["valid_from"], window.chart_prices[-1]["valid_to"])
                         adjustment.set_value(0)
                         adjustment.emit("changed")
@@ -173,7 +188,7 @@ def smoke(resource_path):
                                 large = target == 1503
                                 window.set_size_request(1503 if large else 320, 1002 if large else 320)
                                 window.set_default_size(target, 1002 if large else 700)
-                                end = time.monotonic() + 4
+                                end = time.monotonic() + layout_timeout
                                 while time.monotonic() < end:
                                     while context.pending() and time.monotonic() < end:
                                         context.iteration(False)
