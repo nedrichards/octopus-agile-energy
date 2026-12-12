@@ -71,14 +71,21 @@ def smoke(resource_path):
                 window.present()
                 for view in ("prices", "plan", "usage"):
                     window.show_main_view(view)
-                    end = time.monotonic() + 1.5
+                    # A mapped stack can still be waiting for its child allocation,
+                    # particularly on Broadway without a connected browser.
+                    plot = {"prices": window.price_chart, "plan": window.plan_price_chart,
+                            "usage": window.usage_chart_area}[view]
+                    end = time.monotonic() + 4
+                    context = GLib.MainContext.default()
                     while time.monotonic() < end:
-                        if (window.main_view_stack.get_visible_child().get_mapped()
-                                and (view != "plan" or (window.best_slot_start_time and window.plan_price_chart.get_width() > 0))
-                                and window.get_width() > 0 and window.price_chart.get_width() > 0):
+                        while context.pending() and time.monotonic() < end:
+                            context.iteration(False)
+                        if (plot.get_mapped() and plot.get_width() > 0
+                                and (view != "plan" or window.best_slot_start_time)):
                             break
-                        GLib.MainContext.default().iteration(False)
                         time.sleep(0.005)
+                    else:
+                        raise AssertionError((view, width, plot.get_mapped(), plot.get_width(), errors))
                     assert window.main_view_stack.get_visible_child_name() == view
                     assert window.main_view_stack.get_visible_child().get_mapped(), view
                     assert not errors, errors
@@ -108,6 +115,7 @@ def smoke(resource_path):
                         assert window.usage_state_stack.get_visible_child_name() == "content"
                         assert None in window.usage_chart_points
                         if width == 1503:
+                            assert window.wide_usage_box.get_width() == 1439
                             # GTK clamps invalid natural heights before returning
                             # them. Fail on its diagnostic during measurement.
                             flags = GLib.LogLevelFlags
