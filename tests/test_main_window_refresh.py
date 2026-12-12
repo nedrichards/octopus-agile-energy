@@ -15,6 +15,26 @@ from src.usage_history import USAGE_CACHE_VERSION
 
 
 class PriceRefreshCoordinationTests(unittest.TestCase):
+    def test_known_dual_forecast_reuses_one_session_without_requesting_standard_rates(self):
+        window = SimpleNamespace(
+            _format_octopus_datetime=MainWindow._format_octopus_datetime, cache_manager=Mock(),
+            _is_current_fetch=Mock(return_value=True), _process_and_set_prices=Mock(),
+            _finish_price_refresh=Mock(), _show_error_if_current=Mock(),
+        )
+        window._fetch_dual_register_rates = lambda *args: MainWindow._fetch_dual_register_rates(window, *args)
+        rates = [{"valid_from": "2024-01-01T00:00:00Z", "valid_to": None, "value_inc_vat": 20}]
+        with patch("src.ui.main_window.requests.get") as standard, \
+                patch("src.ui.main_window.fetch_pages", return_value=rates) as pages, \
+                patch("src.ui.main_window.GLib.idle_add") as idle:
+            MainWindow.fetch_price_data(window, True, 1, ("E-2R-PRODUCT-H", "DUAL", "_H"))
+        standard.assert_not_called()
+        day, night = pages.call_args_list
+        self.assertIn("/day-unit-rates/", day.args[0])
+        self.assertIn("/night-unit-rates/", night.args[0])
+        self.assertIs(day.kwargs["session"], night.kwargs["session"])
+        window._process_and_set_prices.assert_called_once()
+        idle.assert_called_once_with(window._finish_price_refresh, 1, "complete")
+
     def test_duplicate_automatic_refresh_is_ignored(self):
         window = SimpleNamespace(
             price_refresh_in_progress=True,

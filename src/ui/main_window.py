@@ -18,7 +18,7 @@ from ..find_cheapest_presentation import (
     build_fixed_start_presentation,
 )
 from ..markup import markup
-from ..octopus_api import OctopusApiError, account_refresh, fetch_pages
+from ..octopus_api import OctopusApiError, account_refresh, fetch_pages, page_session
 from ..price_bands import PRICE_BAND_VERSION, get_price_band
 from ..price_cache import (
     PRICE_RETRY_DELAYS_SECONDS,
@@ -2047,28 +2047,31 @@ class MainWindow(Adw.ApplicationWindow):
                     auth = HTTPBasicAuth(api_key, '')
 
                 period_from, period_to = get_price_request_period(now)
-                response = requests.get(
-                    rates_url,
-                    params={
-                        'period_from': self._format_octopus_datetime(period_from),
-                        'period_to': self._format_octopus_datetime(period_to),
-                        'page_size': 100,
-                    },
-                    timeout=10,
-                    auth=auth,
-                )
-                if self._handle_tariff_fetch_error(response, request_id):
-                    return
-
-                if self._is_dual_register_response(response):
+                if tariff_type == "DUAL":
                     raw_rates = self._fetch_dual_register_rates(product_code, selected_tariff_code, now, auth)
                 else:
-                    response.raise_for_status()
-                    data = response.json()
-                    records = data.get("results", [])
-                    if data.get("next"):
-                        records.extend(fetch_pages(data["next"], api_key=api_key))
-                    raw_rates = records
+                    response = requests.get(
+                        rates_url,
+                        params={
+                            'period_from': self._format_octopus_datetime(period_from),
+                            'period_to': self._format_octopus_datetime(period_to),
+                            'page_size': 100,
+                        },
+                        timeout=10,
+                        auth=auth,
+                    )
+                    if self._handle_tariff_fetch_error(response, request_id):
+                        return
+
+                    if self._is_dual_register_response(response):
+                        raw_rates = self._fetch_dual_register_rates(product_code, selected_tariff_code, now, auth)
+                    else:
+                        response.raise_for_status()
+                        data = response.json()
+                        records = data.get("results", [])
+                        if data.get("next"):
+                            records.extend(fetch_pages(data["next"], api_key=api_key))
+                        raw_rates = records
                 if tariff_type == "AGILE":
                     raw_rates = normalize_forecast(raw_rates)
                     raw_rates = [r for r in raw_rates if period_from <= datetime.fromisoformat(r["valid_from"]) < period_to]
@@ -2098,7 +2101,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
 
         except (requests.exceptions.RequestException, OctopusApiError, ValueError, TypeError, AttributeError) as e:
-            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            status_code = e.status_code if isinstance(e, OctopusApiError) else getattr(getattr(e, "response", None), "status_code", None)
             outcome = (
                 "retryable-error"
                 if status_code is None or status_code in {408, 429} or status_code >= 500
@@ -2106,7 +2109,7 @@ class MainWindow(Adw.ApplicationWindow):
             )
             GLib.idle_add(
                 self._show_error_if_current,
-                f"Network error: {type(e).__name__}",
+                f"Price request failed (HTTP {status_code})." if status_code else "Could not retrieve prices.",
                 request_id,
                 outcome == "retryable-error",
             )
@@ -2171,10 +2174,11 @@ class MainWindow(Adw.ApplicationWindow):
     def _fetch_dual_register_rates(self, product_code, tariff_code, now, auth):
         start, end = get_price_request_period(now)
         registers = []
-        for endpoint in ("day-unit-rates", "night-unit-rates"):
-            url = f"https://api.octopus.energy/v1/products/{product_code}/electricity-tariffs/{tariff_code}/{endpoint}/"
-            url += f"?period_from={self._format_octopus_datetime(start)}&period_to={self._format_octopus_datetime(end)}&page_size=1500"
-            registers.append(list(fetch_pages(url, api_key=auth.username if auth else None)))
+        with page_session() as session:
+            for endpoint in ("day-unit-rates", "night-unit-rates"):
+                url = f"https://api.octopus.energy/v1/products/{product_code}/electricity-tariffs/{tariff_code}/{endpoint}/"
+                url += f"?period_from={self._format_octopus_datetime(start)}&period_to={self._format_octopus_datetime(end)}&page_size=1500"
+                registers.append(list(fetch_pages(url, api_key=auth.username if auth else None, session=session)))
         return build_dual_register_price_windows(*registers, start, end)
 
     @staticmethod
@@ -2241,6 +2245,7 @@ class MainWindow(Adw.ApplicationWindow):
         return {
             "AGILE": "Agile",
             "GO": "Go",
+            "DUAL": "a day/night tariff",
             "INTELLIGENT": "Intelligent Go",
         }.get(tariff_type, "an unknown tariff type")
 

@@ -587,17 +587,18 @@ def build_historical_usage_costs(account_data, usage_samples, *, mpan=None, fail
 
 
 def fetch_historical_unit_rates(product_code, tariff_code, period_start, period_end):
-    try:
-        return fetch_historical_tariff_records(
-            product_code,
-            tariff_code,
-            "standard-unit-rates",
-            period_start,
-            period_end,
-        )
-    except OctopusApiError as exc:
-        if "day and night rates" not in str(exc).lower():
-            raise
+    if not tariff_code.startswith("E-2R-"):
+        try:
+            return fetch_historical_tariff_records(
+                product_code,
+                tariff_code,
+                "standard-unit-rates",
+                period_start,
+                period_end,
+            )
+        except OctopusApiError as exc:
+            if "day and night rates" not in str(exc).lower():
+                raise
 
     day_rates = fetch_historical_tariff_records(
         product_code,

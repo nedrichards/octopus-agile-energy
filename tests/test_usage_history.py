@@ -47,7 +47,6 @@ class UsageHistoryTests(unittest.TestCase):
 
         with patch("src.usage_history.fetch_historical_tariff_records") as fetch_records:
             fetch_records.side_effect = [
-                OctopusApiError("API request failed with status 400. This tariff has day and night rates, not standard."),
                 day_rates,
                 night_rates,
             ]
@@ -55,8 +54,18 @@ class UsageHistoryTests(unittest.TestCase):
             rates = fetch_historical_unit_rates("PRODUCT", "E-2R-PRODUCT-H", period_start, period_end)
 
         self.assertEqual([rate["value_inc_vat"] for rate in rates], [30.0, 10.0])
-        self.assertEqual(fetch_records.call_args_list[1].args[2], "day-unit-rates")
-        self.assertEqual(fetch_records.call_args_list[2].args[2], "night-unit-rates")
+        self.assertEqual(fetch_records.call_count, 2)
+        self.assertEqual(fetch_records.call_args_list[0].args[2], "day-unit-rates")
+        self.assertEqual(fetch_records.call_args_list[1].args[2], "night-unit-rates")
+
+    def test_unrecognised_register_still_honours_dual_response(self):
+        start = datetime(2026, 4, 1, tzinfo=UTC)
+        with patch("src.usage_history.fetch_historical_tariff_records", side_effect=[
+            OctopusApiError("This tariff has day and night rates."), [], [],
+        ]) as records:
+            self.assertEqual(fetch_historical_unit_rates("PRODUCT", "UNKNOWN", start, start + timedelta(hours=1)), [])
+        self.assertEqual([call.args[2] for call in records.call_args_list],
+                         ["standard-unit-rates", "day-unit-rates", "night-unit-rates"])
 
     def test_historical_dual_register_rates_respect_validity_transitions_and_gaps(self):
         period_start = datetime(2026, 4, 1, 0, 0, tzinfo=UTC)
@@ -73,7 +82,6 @@ class UsageHistoryTests(unittest.TestCase):
         ]
 
         with patch("src.usage_history.fetch_historical_tariff_records", side_effect=[
-            OctopusApiError("This tariff has day and night rates."),
             day_rates,
             night_rates,
         ]):

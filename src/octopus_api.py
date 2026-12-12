@@ -120,7 +120,7 @@ def get_json(
 
     if response.status_code == 401:
         logger.warning("Octopus API authentication failed")
-        raise OctopusApiError("Authentication failed for the API.")
+        raise OctopusApiError("Authentication failed for the API.", status_code=401)
 
     try:
         response.raise_for_status()
