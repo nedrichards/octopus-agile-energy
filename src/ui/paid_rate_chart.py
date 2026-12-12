@@ -13,6 +13,7 @@ class PaidRateChart(Gtk.Box):
     def __init__(self):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.add_css_class("card")
+        self.add_css_class("paid-rate-chart")
         self.history = []
         self._presentation = build_paid_rate_presentation([])
         self._static_surface = None

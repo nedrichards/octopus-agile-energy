@@ -20,11 +20,11 @@ class CustomSpinButton(Gtk.Box):
         self._value = min_val
         self.accessible_label = accessible_label
 
-        self.add_css_class('linked')
         self.set_accessible_role(Gtk.AccessibleRole.SPIN_BUTTON)
         self.set_focusable(True)
 
         self.label = Gtk.Label()
+        self.label.add_css_class("numeric")
         self.label.set_width_chars(6)
         self.label.set_xalign(0.5)
         self.label.set_valign(Gtk.Align.CENTER)
@@ -127,6 +127,8 @@ class CustomSpinButton(Gtk.Box):
         else:
             value_text = f"{hours}h {minutes}m"
 
+        self.minus_button.set_sensitive(self._value > self.min_val)
+        self.plus_button.set_sensitive(self._value < self.max_val)
         self.label.set_text(value_text)
         self.update_property(
             [

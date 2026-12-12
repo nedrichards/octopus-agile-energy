@@ -67,7 +67,7 @@ def smoke(resource_path):
                     window._load_usage_dashboard_background(window._usage_analysis_generation, "synthetic", "", prices, None)
                 if width > 1024:
                     # Broadway defaults to a 1024px display.
-                    window.set_size_request(width, -1)
+                    window.set_size_request(width, 320)
                 window.present()
                 for view in ("prices", "plan", "usage"):
                     window.show_main_view(view)
@@ -83,7 +83,10 @@ def smoke(resource_path):
                     assert window.main_view_stack.get_visible_child().get_mapped(), view
                     assert not errors, errors
                     assert (window.get_width() <= width if width == 390 else window.get_width() >= 1000), (view, width, window.get_width())
+                    assert window.switcher_bar.get_reveal() == (width == 390)
                     if view == "prices":
+                        assert window.price_card_description.get_visible()
+                        assert "–" in window.price_card_description.get_text()
                         chart = window.price_chart
                         chart.set_compact_mode(True, width, 60)
                         chart.set_prices(prices[:60], 0)
@@ -120,6 +123,13 @@ def smoke(resource_path):
                         window.usage_period_box.set_selected(0)
                     else:
                         assert window.best_slot_start_time
+                        spin = window.duration_spin_button
+                        initial = spin.get_value()
+                        assert spin.on_key_pressed(None, Gdk.KEY_Home, 0, 0)
+                        assert not spin.minus_button.get_sensitive()
+                        assert spin.on_key_pressed(None, Gdk.KEY_End, 0, 0)
+                        assert not spin.plus_button.get_sensitive()
+                        spin.set_value(initial)
 
                 # Exercise an actual one-shot clock callback and re-arm it.
                 window._next_price_refresh_at = datetime.now(UTC) + timedelta(milliseconds=100)

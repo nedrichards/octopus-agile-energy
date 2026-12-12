@@ -19,7 +19,7 @@ from ..find_cheapest_presentation import (
 )
 from ..markup import markup
 from ..octopus_api import OctopusApiError, account_refresh, fetch_pages
-from ..price_bands import PRICE_BAND_NEGATIVE, PRICE_BAND_VERSION, get_price_band
+from ..price_bands import PRICE_BAND_VERSION, get_price_band
 from ..price_cache import (
     PRICE_RETRY_DELAYS_SECONDS,
     build_rates_cache_key,
@@ -41,6 +41,7 @@ from ..price_logic import (
 from ..price_logic import find_cheapest_slot as calculate_cheapest_slot
 from ..price_logic import find_cheapest_timer_slot as calculate_cheapest_timer_slot
 from ..secrets_manager import get_api_key
+from ..time_formatting import format_uk_time_window
 from ..uk_time import UK_TIMEZONE, expected_half_hours_for_local_day, is_complete_usage_day
 from ..usage_history import (
     ACCOUNT_NUMBER_PATTERN,
@@ -114,7 +115,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._price_blocked = False
         self._applying_settings = False
         self._plan_timer_id = None
-        self._update_window_title()
 
         self.all_prices = []
         self.chart_prices = []
@@ -330,7 +330,7 @@ class MainWindow(Adw.ApplicationWindow):
         """Create the application's header bar."""
         header_bar = Adw.HeaderBar.new()
         self.header_title_widget = Adw.WindowTitle.new("Agile Rates", "")
-        header_bar.set_title_widget(self.header_title_widget)
+        self._update_window_title()
 
         # Refresh button on the left.
         self.header_refresh_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
@@ -346,8 +346,11 @@ class MainWindow(Adw.ApplicationWindow):
 
         menu_model = Gio.Menu.new()
         menu_model.append("Preferences", "app.preferences")
-        menu_model.append("About", "app.about")
-        menu_model.append("Quit", "app.quit")
+        menu_model.append("Keyboard Shortcuts", "app.show-help-overlay")
+        menu_model.append("About Agile Rates", "app.about")
+        session_menu = Gio.Menu.new()
+        session_menu.append("Quit", "app.quit")
+        menu_model.append_section(None, session_menu)
         menu_button.set_menu_model(menu_model)
         header_bar.pack_end(menu_button)
 
@@ -441,12 +444,15 @@ class MainWindow(Adw.ApplicationWindow):
         row.set_activatable(False)
         value_label = Gtk.Label.new()
         value_label.set_xalign(1)
+        value_label.set_wrap(True)
+        value_label.add_css_class("numeric")
         value_label.set_hexpand(True)
         row.add_suffix(value_label)
         return row, value_label
 
     def _create_usage_metric_card(self, title, icon_name):
         card = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.add_css_class("card")
         card.add_css_class("usage-metric-card")
         card.set_hexpand(True)
 
@@ -738,34 +744,18 @@ class MainWindow(Adw.ApplicationWindow):
             self.header_title_widget.set_subtitle(subtitle)
 
     def setup_ui(self):
-        """
-        Sets up the main user interface layout using Gtk.Box and Adwaita widgets.
-        The entire content is now wrapped in a Gtk.ScrolledWindow.
-        """
-        # Get the configured header bar widget.
+        """Build the three workspaces and their shared adaptive navigation."""
         header_bar = self.create_headerbar_widget()
+        toolbar = Adw.ToolbarView.new()
+        toolbar.add_top_bar(header_bar)
 
-        # Root vertical box that will hold the header bar and the main scrollable content.
-        root_vbox = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        root_vbox.append(header_bar)  # Header bar is the first child of the root box.
-
-        # Main content area. Individual sections decide whether they should clamp.
         overall_content_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=20)
         self.overall_content_box = overall_content_box
 
-        top_content_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.top_content_box = top_content_box
         top_clamp = Adw.Clamp.new()
-        top_clamp.set_child(top_content_box)
-
-        bottom_content_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.bottom_content_box = bottom_content_box
-
         overall_content_box.append(top_clamp)
+        bottom_content_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
-        # Create a scrolled window for the entire main content.
-        # Adw.ApplicationWindow handles scrolling of its main content, so this Gtk.ScrolledWindow
-        # should now contain the clamp, and be placed inside the root_vbox.
         scrolled_content = Gtk.ScrolledWindow.new()
         scrolled_content.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scrolled_content.set_vexpand(True)
@@ -809,8 +799,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.plan_chart_column = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.plan_chart_column.set_hexpand(True)
-        self.plan_chart_column.add_css_class("chart-background")
         self.plan_chart_scroller = Gtk.ScrolledWindow.new()
+        self.plan_chart_scroller.add_css_class("card")
+        self.plan_chart_scroller.set_overflow(Gtk.Overflow.HIDDEN)
         self.plan_chart_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self.plan_chart_scroller.set_hexpand(True)
         self.plan_chart_scroller.set_propagate_natural_height(True)
@@ -828,7 +819,8 @@ class MainWindow(Adw.ApplicationWindow):
         plan_scroll.set_child(self.plan_page_box)
 
         usage_chart_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        usage_chart_box.add_css_class("chart-background")
+        usage_chart_box.add_css_class("card")
+        usage_chart_box.set_overflow(Gtk.Overflow.HIDDEN)
         self.usage_chart_box = usage_chart_box
         usage_page_box.prepend(usage_chart_box)
 
@@ -1212,66 +1204,37 @@ class MainWindow(Adw.ApplicationWindow):
             "view-list-symbolic",
         )
         self.main_view_stack.add_titled_with_icon(plan_scroll, "plan", "Plan", "alarm-symbolic")
-        self.main_view_stack.add_titled_with_icon(self.usage_state_stack, "usage", "Usage", "preferences-system-symbolic")
+        self.main_view_stack.add_titled_with_icon(self.usage_state_stack, "usage", "Usage", "power-profile-balanced-symbolic")
 
         view_switcher = Adw.ViewSwitcher.new()
         view_switcher.set_stack(self.main_view_stack)
         view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
-        view_switcher.set_halign(Gtk.Align.CENTER)
-        view_switcher.set_margin_top(6)
-        view_switcher.set_margin_bottom(6)
-        root_vbox.append(view_switcher)
-        root_vbox.append(self.main_view_stack)  # Replaces single-page content with adaptive sections.
+        header_bar.set_title_widget(view_switcher)
+        toolbar.set_content(self.main_view_stack)
+        self.switcher_bar = Adw.ViewSwitcherBar.new()
+        self.switcher_bar.set_stack(self.main_view_stack)
+        toolbar.add_bottom_bar(self.switcher_bar)
+        self.set_size_request(320, 320)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 620sp"))
+        narrow.add_setter(header_bar, "title-widget", self.header_title_widget)
+        narrow.add_setter(self.switcher_bar, "reveal", True)
+        self.add_breakpoint(narrow)
 
-        # Current price display card.
-        self.price_card_stack = Gtk.Stack.new()
-        self.price_card_stack.set_hhomogeneous(False)
-        self.price_card_stack.set_vhomogeneous(False)
-        self.price_card_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.price_card_stack.set_transition_duration(200)
-
-        self.price_card = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.price_card.set_halign(Gtk.Align.CENTER)
-        self.price_card.set_valign(Gtk.Align.START)
-        self.price_card.set_vexpand(False)
-        self.price_card.add_css_class("regular-price-card")
-
+        self.price_card = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.price_card_title = Gtk.Label.new()
-        self.price_card_title.add_css_class("regular-price-title")
-        self.price_card_title.set_halign(Gtk.Align.CENTER)
-        self.price_card_title.set_justify(Gtk.Justification.CENTER)
-        self.price_card.append(self.price_card_title)
-
         self.price_card_description = Gtk.Label.new()
-        self.price_card_description.add_css_class("regular-price-description")
-        self.price_card_description.set_halign(Gtk.Align.CENTER)
-        self.price_card_description.set_wrap(True)
-        self.price_card_description.set_justify(Gtk.Justification.CENTER)
-        self.price_card.append(self.price_card_description)
-
-        self.price_card_stack.add_named(self.price_card, "regular")
-
-        self.compact_price_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.compact_price_box.set_halign(Gtk.Align.CENTER)
-        self.compact_price_box.add_css_class("compact-price-card")
-
-        self.compact_price_title = Gtk.Label.new()
-        self.compact_price_title.add_css_class("compact-price-title")
-        self.compact_price_box.append(self.compact_price_title)
-
-        self.compact_price_description = Gtk.Label.new()
-        self.compact_price_description.add_css_class("compact-price-description")
-        self.compact_price_description.set_wrap(True)
-        self.compact_price_description.set_justify(Gtk.Justification.CENTER)
-        self.compact_price_box.append(self.compact_price_description)
-
-        self.price_card_stack.add_named(self.compact_price_box, "compact")
-        top_content_box.append(self.price_card_stack)
+        self.price_card_description.add_css_class("heading")
+        for label in (self.price_card_title, self.price_card_description):
+            label.set_wrap(True)
+            label.set_justify(Gtk.Justification.CENTER)
+            self.price_card.append(label)
+        top_clamp.set_child(self.price_card)
         self._render_price_summary()
 
         # Chart section with a styled background
         chart_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        chart_box.add_css_class("chart-background")  # Apply new background style
+        chart_box.add_css_class("card")
+        chart_box.set_overflow(Gtk.Overflow.HIDDEN)
         self.chart_box = chart_box
 
         self.chart_scroller = Gtk.ScrolledWindow.new()
@@ -1295,13 +1258,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_pane.set_valign(Gtk.Align.START)
         self.plan_result_group = Adw.PreferencesGroup()
         self.plan_result_group.set_title("Cheapest time")
-        self.plan_result_group.set_description("The lowest average price for your selected duration.")
 
         self.plan_controls_group = Adw.PreferencesGroup()
         self.plan_controls_group.set_title("Plan a run")
-        self.plan_controls_group.set_description(
-            "Choose an appliance run time and compare the cheapest exact and timer-friendly windows."
-        )
         self.plan_pane.append(self.plan_controls_group)
         self.plan_pane.append(self.plan_result_group)
 
@@ -1339,12 +1298,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         # --- Duration input ---
         self.duration_row = Adw.ActionRow.new()
-        self.duration_row.set_title("For how long?")
+        self.duration_row.set_title("Run time")
         self.duration_spin_button = CustomSpinButton(
             min_val=0.5,
             max_val=24,
             step=0.5,
-            accessible_label="Duration",
+            accessible_label="Run time",
         )
         self.duration_spin_button.set_value(
             self._clamp_float_setting("find-cheapest-duration-hours", 0.5, 24.0, 1.0)
@@ -1355,12 +1314,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         # --- Start within input ---
         self.start_within_row = Adw.ActionRow.new()
-        self.start_within_row.set_title("In the next?")
+        self.start_within_row.set_title("Finish within")
         self.start_within_spin_button = CustomSpinButton(
             min_val=1,
             max_val=24,
             step=1,
-            accessible_label="Search window",
+            accessible_label="Finish within",
         )
         self.start_within_spin_button.set_value(
             self._clamp_int_setting("find-cheapest-start-within-hours", 1, 24, 8)
@@ -1378,16 +1337,15 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_result_group.add(self.best_slot_message_row)
 
         self.best_slot_result_row, self.best_slot_result_label = self._create_summary_value_row("Best window")
+        self.best_slot_result_label.add_css_class("heading")
         self.plan_result_group.add(self.best_slot_result_row)
         self.average_price_row, self.average_price_label = self._create_summary_value_row("Average price")
         self.plan_result_group.add(self.average_price_row)
 
-        self.comparison_message_row = Adw.ActionRow.new()
-        self.comparison_message_row.set_title("Select a half-hour on the chart to compare another start time.")
-        self.comparison_message_row.set_selectable(False)
-        self.comparison_message_row.set_activatable(False)
-        self.comparison_message_row.add_css_class("dim-label")
-        self.plan_result_group.add(self.comparison_message_row)
+        self.comparison_hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.comparison_hint.add_css_class("dim-label")
+        self.comparison_hint.add_css_class("caption")
+        self.plan_chart_column.append(self.comparison_hint)
         self.comparison_window_row, self.comparison_window_label = self._create_summary_value_row(
             "Selected start"
         )
@@ -1427,12 +1385,14 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.time_label = Gtk.Label.new()
         self.time_label.set_markup("<span size='small'>Last updated: Never</span>")
+        self.time_label.add_css_class("dim-label")
         self.time_label.set_halign(Gtk.Align.END)
         self.time_label.set_margin_top(4)
         bottom_content_box.append(self.time_label)
 
         # Status label for persistent error messages.
         self.status_label = Gtk.Label.new()
+        self.status_label.set_wrap(True)
         self.status_label.set_halign(Gtk.Align.CENTER)
         self.status_label.add_css_class("error")  # Style with red text for errors.
         self.status_label.set_accessible_role(Gtk.AccessibleRole.STATUS)
@@ -1440,7 +1400,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Use Adw.ToastOverlay to display temporary messages, wrapping the entire content.
         self.toast_overlay = Adw.ToastOverlay.new()
-        self.toast_overlay.set_child(root_vbox)  # The root_vbox (containing header and scrolled content) is the child.
+        self.toast_overlay.set_child(toolbar)
         self.set_content(self.toast_overlay)  # Set the toast overlay as the main window content.
         self.main_view_stack.set_visible_child_name(
             self._initial_main_view or self._get_saved_main_view_name()
@@ -1699,15 +1659,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_content_box.set_spacing(12 if compact else USAGE_COLUMN_SPACING)
         self.usage_clamp.set_margin_top(20 if compact else 28)
 
-        chart_margin = max(8, margin - 2)
-        self.price_chart_section.set_margin_top(chart_margin)
-        self.price_chart_section.set_margin_bottom(chart_margin)
-        self.price_chart_section.set_margin_start(chart_margin)
-        self.price_chart_section.set_margin_end(chart_margin)
-        self.usage_chart_box.set_margin_top(0)
-        self.usage_chart_box.set_margin_bottom(0)
-        self.usage_chart_box.set_margin_start(0)
-        self.usage_chart_box.set_margin_end(0)
         switcher_padding = 8 if compact else 10
         for switcher in (self.usage_period_box, self.usage_chart_mode_box):
             switcher.set_margin_top(switcher_padding)
@@ -1727,7 +1678,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.time_label.set_margin_end(0)
         self.usage_updated_label.set_halign(Gtk.Align.CENTER if compact else Gtk.Align.END)
         self.usage_updated_label.set_margin_end(0 if compact else 10)
-        self.status_label.set_wrap(compact)
 
         self.plan_layout_view.set_layout_name("wide" if plan_wide else "narrow")
         self.plan_pane.set_size_request(PLAN_PANE_WIDTH if plan_wide else -1, -1)
@@ -1752,8 +1702,6 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self._set_usage_chart_layout(usage_chart_width)
         self._set_price_summary_mode(price_summary_mode)
-        self.header_title_widget.set_visible(not compact)
-        self.menu_button.set_tooltip_text("Menu" if compact else "Main Menu")
 
         # Resizing only changes the data horizon when the number of slots changes.
         if self.current_price_data and self._chart_slot_capacity != get_chart_slot_count(width):
@@ -2040,7 +1988,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.comparison_window_label.set_text(presentation["window_text"])
         self.comparison_price_label.set_text(presentation["average_price_text"])
         self.comparison_delta_label.set_text(presentation["comparison_text"])
-        self.comparison_message_row.set_visible(False)
+        self.comparison_hint.set_visible(False)
         for row in self.comparison_result_rows:
             row.set_visible(True)
 
@@ -2050,9 +1998,9 @@ class MainWindow(Adw.ApplicationWindow):
             row.set_visible(False)
 
         if show_instruction:
-            message = "Select a half-hour on the chart to compare another start time."
-        self.comparison_message_row.set_title(message or "")
-        self.comparison_message_row.set_visible(bool(message))
+            message = "Select a half-hour to compare start times."
+        self.comparison_hint.set_text(message or "")
+        self.comparison_hint.set_visible(bool(message))
 
     def _scroll_chart_to_time(self, target_time):
         target_index = self._find_chart_index_for_time(target_time)
@@ -2536,17 +2484,11 @@ class MainWindow(Adw.ApplicationWindow):
         price_pounds = current_rate['price_gbp']
         price_band = get_price_band(price_pounds)
 
-        if price_band == PRICE_BAND_NEGATIVE:
-            status = "Negative (you get paid to use electricity!)"
-        else:
-            status = price_band.title()
-        css_class = f"price-{price_band}"
-
+        interval = format_uk_time_window(current_rate["valid_from"], current_rate["valid_to"], separator="–")
         self._set_price_summary(
             format_unit_price_gbp(price_pounds),
-            f"The current price is {status}",
-            compact_description="",
-            css_class=css_class,
+            f"{price_band.title()} price · {interval}",
+            css_class=f"price-{price_band}",
         )
         self._set_last_updated_label(self.time_label, self._price_synced_at)
         self._set_price_content_state()
@@ -2614,25 +2556,20 @@ class MainWindow(Adw.ApplicationWindow):
         self._render_price_summary(animate=True)
 
     def _set_price_summary_mode(self, mode):
-        self.price_summary_mode = mode
-        self._render_price_summary()
+        if mode != self.price_summary_mode:
+            self.price_summary_mode = mode
+            self._render_price_summary()
 
     def _render_price_summary(self, animate=False):
+        compact = self.price_summary_mode == "compact"
+        self.price_card_title.set_css_classes(["title-1" if compact else "price-title", "numeric"])
         self.price_card_title.set_text(self.price_summary_title)
-        self.price_card_description.set_text(self.price_summary_description)
-        self.price_card_description.set_visible(bool(self.price_summary_description))
-
-        self.compact_price_title.set_markup(
-            markup(t"<span size='xx-large' weight='bold'>{self.price_summary_title}</span>")
-        )
-        self.compact_price_description.set_text(self.price_summary_compact_description)
-        self.compact_price_description.set_visible(bool(self.price_summary_compact_description))
-
-        self._apply_price_summary_classes()
-        self.price_card_stack.set_visible_child_name(self.price_summary_mode)
-        self._queue_price_summary_refresh()
-        if animate:
-            self._fade_widget_in(self.price_card_stack)
+        description = self.price_summary_compact_description if compact else self.price_summary_description
+        self.price_card_description.set_text(description)
+        self.price_card_description.set_visible(bool(description))
+        self.price_card.set_css_classes([self.price_summary_css_class] if self.price_summary_css_class else [])
+        if animate and self.price_card.get_mapped():
+            self._fade_widget_in(self.price_card)
 
     def _refresh_usage_estimate(self):
         insight = self._usage_dashboard_insight
@@ -4218,23 +4155,3 @@ class MainWindow(Adw.ApplicationWindow):
         cr.arc(x + radius, y + height - radius, radius, math.pi / 2, math.pi)
         cr.arc(x + radius, y + radius, radius, math.pi, 3 * math.pi / 2)
         cr.close_path()
-
-    def _apply_price_summary_classes(self):
-        for widget in (self.price_card, self.compact_price_box):
-            widget.remove_css_class("price-high")
-            widget.remove_css_class("price-medium")
-            widget.remove_css_class("price-low")
-            widget.remove_css_class("price-negative")
-            if self.price_summary_css_class:
-                widget.add_css_class(self.price_summary_css_class)
-
-    def _queue_price_summary_refresh(self):
-        for widget in (
-            self.price_card_stack,
-            self.price_card,
-            self.compact_price_box,
-            self.compact_price_title,
-            self.compact_price_description,
-        ):
-            widget.queue_allocate()
-            widget.queue_draw()

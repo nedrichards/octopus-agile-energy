@@ -128,7 +128,9 @@ class PriceChartWidget(Gtk.Overlay):
         self._interaction_area.queue_draw()
 
     def set_compact_mode(self, compact, width, slot_count=0):
-        margin_left = 38 if compact else 45
+        # Leave space for the currency sign and negative rates at the user's text size.
+        tick_width, _ = self._layout_size(self._create_text_layout(format_gbp(-0.88), scale=0.9))
+        margin_left = tick_width + 12
         margin_right = 10 if compact else 15
         margin_top = 16 if compact else 20
         margin_bottom = 26 if compact else 30
