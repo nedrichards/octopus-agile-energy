@@ -28,7 +28,7 @@ class TrailingPaidRateTests(unittest.TestCase):
         history = [((start + timedelta(days=i)).isoformat(), 20 if 300 <= i < 345 else None)
                    for i in range(400)]
         options, label = paid_rate_period_options(history)
-        self.assertEqual(options, [(None, "All available · 45 days")])
+        self.assertEqual(options, [(None, "All · 45 days")])
         self.assertEqual(label, "Available history · 45 days")
         points, message = select_paid_rate_period(history, None)
         self.assertEqual(len(points), 45)

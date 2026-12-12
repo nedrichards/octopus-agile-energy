@@ -202,7 +202,7 @@ def paid_rate_period_options(history):
         if first <= cutoff and starts and starts[0] != valid[0][0] and starts[0] not in seen:
             options.append((duration, label))
             seen.add(starts[0])
-    options.append((None, f"All available · {span}"))
+    options.append((None, f"All · {span}"))
     return options, f"Available history · {span}"
 
 
