@@ -61,6 +61,17 @@ class PlanBoundaries(unittest.TestCase):
         self.assertEqual(view["average_price_text"], selection["average_price_text"])
         self.assertEqual(selection["highlight_start"], now)
 
+    def test_last_possible_start_can_beat_every_half_hour_boundary(self):
+        for start in (START, datetime(2026, 10, 25, tzinfo=UTC)):
+            now = (start + timedelta(minutes=15)).astimezone(UK_TIMEZONE)
+            prices = forecast([.5, .4, .3, .2, .1], start)
+            best = find_cheapest_slot(prices, now, 1, 2)
+            self.assertEqual(best["end"], start + timedelta(hours=2, minutes=15))
+            self.assertAlmostEqual(best["average_price_gbp"], .2)
+            aligned = find_cheapest_slot(prices, now, 1, 2, whole_hour_starts_only=True)
+            self.assertEqual(aligned["start"], start + timedelta(hours=1))
+            self.assertEqual(find_cheapest_slot(prices[:-1], now, 1, 2), aligned)
+
     def test_future_start_can_win_and_immediate_needs_last_partial_rate(self):
         now = START + timedelta(minutes=29)
         prices = forecast([0.01, 0.01, 0.51, 0.02, 0.02])

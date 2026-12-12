@@ -33,6 +33,10 @@ def find_cheapest_slot(
     # Compare an immediate run with future tariff boundaries. The first
     # and last partial intervals are charged for their actual elapsed time.
     starts = [now, *(p["valid_from"] for p in ordered if now < p["valid_from"] <= latest)]
+    # For half-hour multiples the cost varies linearly between boundaries.
+    # The final partial segment may reach its minimum at the deadline.
+    if latest > starts[-1]:
+        starts.append(latest)
     best = None
     for start in starts:
         if start > latest:
