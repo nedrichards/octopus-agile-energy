@@ -11,7 +11,7 @@ from src.ui.preferences_window import PreferencesDialog
 class UsageRefreshRecoveryTests(unittest.TestCase):
     def window(self):
         window = SimpleNamespace(
-            _closed=False, usage_refresh_in_progress=False, usage_refresh_attempted=True,
+            _closed=False, _usage_epoch=1, _pending_usage=None, usage_refresh_in_progress=False, usage_refresh_attempted=True,
             _usage_refresh_retry_after=100, settings=Mock(), _set_usage_refreshing_label=Mock(),
             _refresh_usage_history_background=Mock(), usage_state_stack=Mock(), _set_usage_loading_state=Mock(),
         )
@@ -35,32 +35,24 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
         window._set_usage_refreshing_label.assert_called_once_with()
 
     def test_first_refresh_saves_recent_data_before_fetching_archive(self):
-        window = SimpleNamespace(
-            _usage_cache_is_fresh=Mock(return_value=False), _get_usage_cache=Mock(return_value=(None, None)),
-            _build_historical_usage_costs_for_cache=Mock(return_value=[]), usage_cache_manager=Mock(),
-            _update_usage_insights=Mock(), _finish_usage_history_background_refresh=Mock(),
-        )
-        batch = SimpleNamespace(samples=[{"interval_start": "2026-11-30T00:00:00Z", "consumption": 1}],
-                                mpan="example", meter_identity="example")
+        from datetime import UTC, datetime
 
-        def fetch_archive(*_args):
-            window.usage_cache_manager.set.assert_called_once()
-            self.assertFalse(window.usage_cache_manager.set.call_args.args[1]["cost_archive_backfilled"])
-            idle.assert_called_once_with(window._update_usage_insights)
+        from src.usage_history import MeterSamples, refresh_history
+
+        now = datetime(2026, 12, 1, tzinfo=UTC)
+        batch = MeterSamples([{"interval_start": "2026-11-30T00:00:00Z", "consumption": 1}], "meter", "mpan")
+        publish = Mock()
+
+        def fetch_archive(*_args, **_kwargs):
+            self.assertTrue(publish.called)
+            self.assertFalse(publish.call_args_list[0].args[0]["cost_archive_backfilled"])
             return []
 
-        window._fetch_daily_usage_archive_for_cache = fetch_archive
-        with patch("src.ui.main_window.get_api_key", return_value="example"), \
-                patch("src.ui.main_window.get_account_data", return_value={}), \
-                patch("src.ui.main_window.refresh_recent_usage_samples", return_value=(None, batch)), \
-                patch("src.ui.main_window.recheck_dual_register_costs", side_effect=lambda _a, _c, data, *_: data), \
-                patch("src.ui.main_window.repair_usage_history", side_effect=lambda _a, data, **_: data), \
-                patch("src.ui.main_window.GLib.idle_add") as idle:
-            MainWindow._refresh_usage_history_background(window, "A-EXAMPLE")
-
-        self.assertEqual(window.usage_cache_manager.set.call_count, 2)
-        self.assertTrue(window.usage_cache_manager.set.call_args.args[1]["cost_archive_backfilled"])
-        idle.assert_called_with(window._finish_usage_history_background_refresh, True)
+        with patch("src.usage_history.refresh_recent_usage_samples", return_value=(None, batch)), \
+                patch("src.usage_history.fetch_daily_usage_archive", side_effect=fetch_archive):
+            data, partial = refresh_history({}, None, now, force=False, older=False, publish=publish, current=lambda: True)
+        self.assertTrue(data["cost_archive_backfilled"])
+        self.assertFalse(partial)
 
     def test_manual_refresh_bypasses_retry_delay_but_not_an_active_worker(self):
         window = self.window()
@@ -77,14 +69,14 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
         with patch("src.ui.main_window.get_api_key", return_value="example"), \
                 patch("src.ui.main_window.get_account_data") as account, \
                 patch("src.ui.main_window.GLib.idle_add") as idle:
-            MainWindow._refresh_usage_history_background(window, "A-EXAMPLE")
+            MainWindow._refresh_usage_history_background(window, "A-EXAMPLE", False, 1, False)
         account.assert_not_called()
-        idle.assert_called_once_with(window._finish_usage_history_background_refresh, False)
+        idle.assert_called_once_with(window._finish_usage_history_background_refresh, False, False, 1, False, "")
 
     def test_failed_manual_refresh_restores_timestamp_and_reports_failure(self):
         for failed in (False, True):
             window = SimpleNamespace(
-                _closed=False, usage_refresh_in_progress=True, _usage_synced_at="2026-09-30T08:00:00Z",
+                _closed=False, _usage_epoch=1, _pending_usage=None, usage_refresh_in_progress=True, _usage_synced_at="2026-09-30T08:00:00Z",
                 _usage_dashboard_insight={"cached": True}, _refresh_button_waiting_for_usage=True,
                 _set_usage_updated_label=Mock(), toast_overlay=Mock(), main_view_stack=Mock(),
                 _update_usage_insights=Mock(), header_refresh_button=Mock(),
@@ -100,14 +92,18 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
             self.assertEqual(window._usage_dashboard_insight, {"cached": True})
 
     def test_visible_usage_checks_again_on_the_half_hour(self):
+        from datetime import UTC, datetime
+
         window = SimpleNamespace(_closed=False, update_current_price=Mock(), main_view_stack=Mock(),
+                                 _needs_setup=Mock(return_value=False), _next_boundary=datetime.min.replace(tzinfo=UTC), _on_data_fetch_timer=Mock(),
+                                 _invalidate_plan=Mock(),
                                  refresh_usage_history_background=Mock(), schedule_next_ui_update=Mock())
         window.main_view_stack.get_visible_child_name.return_value = "usage"
         MainWindow._on_ui_update_timer(window)
         window.refresh_usage_history_background.assert_called_once_with()
 
     def test_network_recovery_resets_retry_delay_and_checks_visible_usage(self):
-        window = SimpleNamespace(_usage_refresh_retry_after=999, _on_data_fetch_timer=Mock(),
+        window = SimpleNamespace(_usage_refresh_retry_after=999, _on_data_fetch_timer=Mock(), _needs_setup=Mock(return_value=False),
                                  main_view_stack=Mock(), refresh_usage_history_background=Mock())
         window.main_view_stack.get_visible_child_name.return_value = "usage"
         MainWindow._on_network_changed(window, None, True)
@@ -161,14 +157,13 @@ class AutoDetectResultTests(unittest.TestCase):
         PreferencesDialog._finish_auto_detect(window, 2, ("current",), ("tariff", "_A", "AGILE"), None)
         window._apply_auto_detected_tariff.assert_called_once_with("tariff", "_A", "AGILE")
 
-    def test_reopening_preferences_restores_auto_detect_after_cancelled_request(self):
+    def test_reopening_preferences_waits_for_pending_save(self):
         preferences = Mock()
         preferences._closed = True
-        window = SimpleNamespace(preferences_window=preferences)
+        window = SimpleNamespace(preferences_window=preferences, _reopen_preferences=Mock())
         MainWindow.on_preferences_action(window, None, None)
-        preferences._set_auto_detect_button_state.assert_called_once_with(True)
-        preferences._set_auto_detect_status.assert_called_once_with("")
-        self.assertFalse(preferences._closed)
+        preferences.when_credentials_saved.assert_called_once_with(window._reopen_preferences)
+        preferences.present.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -4,15 +4,14 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 import logging
 import threading
-import time
 from datetime import UTC, datetime
 from typing import ClassVar
 
 import requests
 from gi.repository import Adw, GLib, Gtk
 
-from ..octopus_api import OctopusApiError, get_json
-from ..price_logic import build_region_to_tariffs_map, get_tariff_options, infer_tariff_type_from_code
+from ..octopus_api import OctopusApiError, load_tariff_catalogue
+from ..price_logic import get_tariff_options, infer_tariff_type_from_code
 from ..region_location import (
     REGION_CODE_TO_NAME as SHARED_REGION_CODE_TO_NAME,
 )
@@ -24,14 +23,8 @@ from ..region_location import (
 )
 from ..secrets_manager import get_api_key_async, save_api_key_async
 from ..usage_history import (
-    build_historical_usage_costs,
-    fetch_daily_usage_archive,
+    ACCOUNT_NUMBER_PATTERN,
     get_account_data,
-    get_usage_archive_refresh_start,
-    merge_usage_history,
-    recheck_dual_register_costs,
-    refresh_recent_usage_samples,
-    repair_usage_history,
 )
 from ..utils import CacheManager, weak_callback
 
@@ -44,30 +37,22 @@ class PreferencesDialog(Adw.PreferencesDialog):
         "Agile": "AGILE",
         "Go": "GO",
         "Intelligent Go": "INTELLIGENT",
+        "Day/night (account)": "DUAL",
     }
     TARIFF_CODE_TO_NAME: ClassVar[dict[str, str]] = {v: k for k, v in TARIFF_TYPE_CODES.items()}
     REGION_CODE_TO_NAME: ClassVar[dict[str, str]] = SHARED_REGION_CODE_TO_NAME
     REGION_NAME_TO_CODE: ClassVar[dict[str, str]] = SHARED_REGION_NAME_TO_CODE
 
-    @staticmethod
-    def _contains_token(value, token):
-        normalized = value.upper().replace('_', '-')
-        parts = [part for part in normalized.split('-') if part]
-        return token in parts
-
-    def __init__(self, settings, **kwargs):
+    def __init__(self, settings, refresh_usage=None, **kwargs):
         super().__init__(**kwargs)
         self.set_title("Preferences")
 
         self.settings = settings
+        self.refresh_usage = refresh_usage
         self._credential_revision = 0
+        self._usage_revision = 0
         self._closed = False
         self.cache_manager = CacheManager(initialize=False)
-        self.usage_cache_manager = CacheManager(
-            cache_dir_name="octopus-agile-usage",
-            cache_expiry_days=450,
-            initialize=False,
-        )
         # self.all_regions now stores full names for display in dropdown
         self.all_regions = sorted(self.REGION_CODE_TO_NAME.values())
         self.region_to_tariffs = {}  # To be populated by API data for these regions
@@ -97,6 +82,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         page.add(group)
 
         # Tariff Type selection
+        if self.settings.get_string("selected-tariff-type") == "DUAL":
+            self.TARIFF_TYPES = [*self.TARIFF_TYPES, "Day/night (account)"]
         self.tariff_type_model = Gtk.StringList.new(self.TARIFF_TYPES)
         self.tariff_type_row = Adw.ComboRow.new()
         self.tariff_type_row.set_title("Tariff Type")
@@ -268,7 +255,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._save_api_key_entry(saved)
 
     def on_account_number_changed(self, entry):
-        self.settings.set_string("octopus-account-number", entry.get_text().strip())
+        self.settings.set_string("octopus-account-number", entry.get_text().strip().upper())
 
     def on_auto_detect_clicked(self, _button):
         self.auto_detect_button.set_sensitive(False)
@@ -310,7 +297,11 @@ class PreferencesDialog(Adw.PreferencesDialog):
             return
         self._set_usage_status("Refreshing usage history...")
         account_number = self.settings.get_string("octopus-account-number").strip()
-        threading.Thread(target=self._refresh_usage_history, args=(account_number,), daemon=True).start()
+        if not ACCOUNT_NUMBER_PATTERN.fullmatch(account_number):
+            self._set_usage_status("Enter a valid account number first.")
+            self._set_refresh_usage_button_state(True)
+            return
+        self.refresh_usage(self, account_number)
 
     def _set_usage_status(self, message):
         self.usage_status.set_label(message)
@@ -359,10 +350,14 @@ class PreferencesDialog(Adw.PreferencesDialog):
     def _apply_auto_detected_tariff(self, tariff_code, inferred_region_code, inferred_tariff_type):
         if self._closed:
             return False
+        self._cancel_location()
         self.settings.set_string("selected-tariff-code", tariff_code)
         if inferred_region_code in self.REGION_CODE_TO_NAME:
             self.settings.set_string("selected-region-code", inferred_region_code)
         self.settings.set_string("selected-tariff-type", inferred_tariff_type)
+        if inferred_tariff_type == "DUAL" and "Day/night (account)" not in self.TARIFF_TYPES:
+            self.TARIFF_TYPES = [*self.TARIFF_TYPES, "Day/night (account)"]
+            self.tariff_type_model.append("Day/night (account)")
         self._sync_tariff_type_selection()
         self.load_tariffs_and_regions()
         self._set_auto_detect_status("Auto-detect complete. Tariff settings were updated.")
@@ -379,91 +374,22 @@ class PreferencesDialog(Adw.PreferencesDialog):
                     valid_to = agreement.get("valid_to")
                     tariff_code = agreement.get("tariff_code")
 
-                    if not tariff_code or not valid_from:
+                    if (not tariff_code or not valid_from or not tariff_code.startswith(("E-1R-", "E-2R-"))
+                            or not infer_tariff_type_from_code(tariff_code)
+                            or f"_{tariff_code.split('-')[-1]}" not in self.REGION_CODE_TO_NAME):
                         continue
 
-                    start = datetime.fromisoformat(valid_from)
-                    end = datetime.fromisoformat(valid_to) if valid_to else None
+                    try:
+                        start = datetime.fromisoformat(valid_from)
+                        end = datetime.fromisoformat(valid_to) if valid_to else None
+                    except (ValueError, TypeError):
+                        continue
+                    if not start.tzinfo or (end and not end.tzinfo):
+                        continue
 
                     if start <= now and (end is None or now < end):
                         return tariff_code
 
-        return None
-
-    def _refresh_usage_history(self, account_number):
-        try:
-            account_data = get_account_data(account_number)
-            cache_key = f"octopus_usage_{account_number}"
-            cached_data, _cache_mtime = self.usage_cache_manager.get(cache_key)
-            if not cached_data:
-                cached_data, _cache_mtime = self.cache_manager.get(cache_key)
-            refresh_started_at = datetime.now(UTC)
-            cached_data, batch = refresh_recent_usage_samples(account_data, cached_data, refresh_started_at)
-            if not batch.samples:
-                GLib.idle_add(self._set_usage_status, "No recent usage data found for this account.")
-                return
-
-            fresh_daily_costs = self._build_historical_usage_costs_for_cache(account_data, batch.samples, batch.mpan)
-            fresh_daily_archive = self._fetch_daily_usage_archive_for_cache(
-                account_data,
-                cached_data,
-                refresh_started_at,
-                batch.meter_identity,
-            )
-            refreshed_data = merge_usage_history(
-                cached_data,
-                batch.samples,
-                fresh_daily_costs,
-                now=datetime.now(UTC),
-                fresh_daily_archive=fresh_daily_archive,
-                meter_identity=batch.meter_identity,
-            )
-            try:
-                refreshed_data = recheck_dual_register_costs(
-                    account_data, cached_data, refreshed_data, batch.mpan, refresh_started_at,
-                )
-                refreshed_data = repair_usage_history(account_data, refreshed_data, force=True, older=True)
-            except (OctopusApiError, requests.exceptions.RequestException) as exc:
-                logger.debug("Older usage recheck failed: %s", type(exc).__name__)
-                GLib.idle_add(self._set_usage_status, "Recent usage refreshed; older history recheck failed. Try again later.")
-                self.usage_cache_manager.set(cache_key, refreshed_data)
-                return
-            self.usage_cache_manager.set(cache_key, refreshed_data)
-            GLib.idle_add(
-                self._set_usage_status,
-                f"Usage history refreshed ({len(refreshed_data['samples'])} records).",
-            )
-        except OctopusApiError as e:
-            GLib.idle_add(self._set_usage_status, f"{e} Could not refresh usage history.")
-        except requests.exceptions.RequestException:
-            GLib.idle_add(self._set_usage_status, "Network error. Could not refresh usage history.")
-        except Exception:
-            logger.exception("Unexpected usage-history refresh failure")
-            GLib.idle_add(self._set_usage_status, "An unexpected error occurred while refreshing usage history.")
-        finally:
-            GLib.idle_add(self._set_refresh_usage_button_state, True)
-
-    def _build_historical_usage_costs_for_cache(self, account_data, usage_samples, mpan):
-        try:
-            return build_historical_usage_costs(account_data, usage_samples, mpan=mpan)
-        except OctopusApiError as exc:
-            logger.debug("Historical usage cost refresh failed: %s", type(exc).__name__)
-        except requests.exceptions.RequestException as exc:
-            logger.debug("Historical usage cost network error: %s", type(exc).__name__)
-        except Exception as exc:  # noqa: BLE001 - Optional cost enrichment must not fail the refresh.
-            logger.debug("Unexpected historical usage cost error: %s", type(exc).__name__)
-        return None
-
-    def _fetch_daily_usage_archive_for_cache(self, account_data, cached_data, now, meter_identity):
-        try:
-            return fetch_daily_usage_archive(
-                account_data,
-                period_from=get_usage_archive_refresh_start(cached_data, now),
-                now=now,
-                meter_identity=meter_identity,
-            )
-        except (OctopusApiError, requests.exceptions.RequestException) as exc:
-            logger.debug("Seasonal usage refresh failed: %s", type(exc).__name__)
         return None
 
     def load_tariffs_and_regions(self):
@@ -504,70 +430,9 @@ class PreferencesDialog(Adw.PreferencesDialog):
         """
         Fetches the latest tariff data from the Octopus API based on the selected type.
         """
-        cache_key = "octopus_products_all"
-        url = "https://api.octopus.energy/v1/products/"
         try:
-            cached_data, cache_mtime = self.cache_manager.get(cache_key)
-            # Cache is valid for 24 hours (86400 seconds)
-            if cached_data and (time.time() - cache_mtime) < 86400:
-                logger.debug("All products data loaded from cache.")
-                data = cached_data
-            else:
-                data = get_json(url, timeout=10)
-                self.cache_manager.set(cache_key, data)
-                logger.debug("All products data fetched from API and cached.")
-
-            target_product = None
-            for product in data.get('results', []):
-                # Filter by tariff type
-                code = product['code'].upper()
-                name = product.get('full_name', '').upper()
-                is_go_product = self._contains_token(code, "GO") or self._contains_token(name, "GO")
-                is_intelligent_product = (
-                    self._contains_token(code, "INTELLI")
-                    or self._contains_token(code, "INTELLIGENT")
-                    or self._contains_token(name, "INTELLI")
-                    or self._contains_token(name, "INTELLIGENT")
-                )
-                is_export_product = (
-                    self._contains_token(code, "OUTGOING")
-                    or self._contains_token(code, "EXPORT")
-                    or self._contains_token(name, "OUTGOING")
-                    or self._contains_token(name, "EXPORT")
-                )
-
-                is_match = (
-                    (tariff_type == 'AGILE' and 'AGILE' in code and not is_export_product)
-                    or (tariff_type == 'GO' and is_go_product and not is_intelligent_product)
-                    or (tariff_type == 'INTELLIGENT' and is_intelligent_product)
-                )
-
-                if is_match and product.get('available_from') and not product.get('available_to'):
-                    target_product = product
-                    logger.debug("Found active %s product: %s", tariff_type, product['code'])
-                    break
-
-            if not target_product:
-                GLib.idle_add(self._show_load_error_if_current, f"No active {tariff_type} tariff found.", request_id)
-                return
-
-            product_url = f"https://api.octopus.energy/v1/products/{target_product['code']}/"
-            product_cache_key = f"octopus_product_{target_product['code']}"
-            cached_product_data, product_cache_mtime = self.cache_manager.get(product_cache_key)
-            if cached_product_data and (time.time() - product_cache_mtime) < 86400:
-                logger.debug("Product %s data loaded from cache.", target_product['code'])
-                product_details = cached_product_data
-            else:
-                use_api_key = tariff_type == 'INTELLIGENT'
-                product_details = get_json(product_url, timeout=10, use_api_key=use_api_key)
-                self.cache_manager.set(product_cache_key, product_details)
-                logger.debug("Product %s data fetched from API and cached.", target_product['code'])
-
-            if not self._is_current_load(request_id):
-                return
-
-            self._process_agile_tariffs(product_details, request_id)
-
+            catalogue = load_tariff_catalogue(self.cache_manager, tariff_type, self.REGION_CODE_TO_NAME)
+            GLib.idle_add(self._apply_tariff_data, catalogue, request_id)
         except OctopusApiError as e:
             GLib.idle_add(self._show_load_error_if_current, f"{e} Cannot load tariffs.", request_id)
         except requests.exceptions.RequestException:
@@ -575,13 +440,6 @@ class PreferencesDialog(Adw.PreferencesDialog):
         except Exception:
             logger.exception("Unexpected tariff loading failure")
             GLib.idle_add(self._show_load_error_if_current, "An unexpected error occurred.", request_id)
-
-    def _process_agile_tariffs(self, product_data, request_id):
-        """
-        Processes the fetched Agile tariff data to populate the dropdowns.
-        """
-        region_to_tariffs_map = build_region_to_tariffs_map(product_data, self.REGION_CODE_TO_NAME)
-        GLib.idle_add(self._apply_tariff_data, region_to_tariffs_map, request_id)
 
     def _update_dropdowns_ui(self):
         """
@@ -638,8 +496,16 @@ class PreferencesDialog(Adw.PreferencesDialog):
         """
         selected_display_name = self._get_selected_string(self.region_row)
         selected_region_code = self.REGION_NAME_TO_CODE.get(selected_display_name, "")
+        self._cancel_location()
         self.settings.set_string("selected-region-code", selected_region_code)
         self._update_tariff_dropdown_for_region()
+
+    def _cancel_location(self):
+        if self.location_portal is not None:
+            self.location_portal.cancel()
+            self.location_portal = None
+            self.location_button.set_sensitive(True)
+            self.location_status.set_label("")
 
     def on_location_suggestion_clicked(self, _button):
         self.location_button.set_sensitive(False)
@@ -648,6 +514,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.location_portal.start()
 
     def _apply_location_suggestion(self, region_code):
+        self.location_portal = None
         region_name = self.REGION_CODE_TO_NAME.get(region_code)
         if not region_name:
             self._location_suggestion_failed("The location did not match a known electricity region.")
@@ -713,7 +580,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._closed = True
         self._load_generation = getattr(self, "_load_generation", 0) + 1
         self._auto_detect_generation = getattr(self, "_auto_detect_generation", 0) + 1
-        if self.location_portal is not None:
-            self.location_portal.cancel()
-            self.location_portal = None
-        self._save_api_key_entry(lambda _saved: None)
+        self._cancel_location()
+        account = self.settings.get_string("octopus-account-number").strip()
+        if not account or ACCOUNT_NUMBER_PATTERN.fullmatch(account):
+            self._save_api_key_entry(lambda _saved: None)

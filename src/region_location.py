@@ -72,7 +72,21 @@ def load_region_features(path: str | Path = REGION_DATA_PATH) -> list[dict[str, 
     features = data.get("features")
     if not isinstance(features, list):
         raise TypeError("The bundled electricity-region data has no features list.")
+    for feature in features:
+        points = [point for ring in _rings_for_geometry(feature.get("geometry", {})) for point in ring]
+        if points:
+            xs, ys = zip(*points, strict=True)
+            feature["_bounds"] = min(xs), min(ys), max(xs), max(ys)
     return features
+
+
+def _outside_bounds(feature, latitude, longitude, distance=0.0):
+    if "_bounds" not in feature:
+        return False
+    west, south, east, north = feature["_bounds"]
+    dx = max(west - longitude, longitude - east, 0) * math.cos(math.radians(latitude))
+    dy = max(south - latitude, latitude - north, 0)
+    return math.hypot(dx, dy) * 111_320 > distance
 
 
 def feature_region_code(feature: dict[str, Any]) -> str | None:
@@ -174,7 +188,7 @@ def is_near_region_boundary(
         return False
     region_features = features if features is not None else load_region_features()
     for feature in region_features:
-        if feature_region_code(feature) is None:
+        if feature_region_code(feature) is None or _outside_bounds(feature, latitude, longitude, accuracy_meters):
             continue
         for ring in _rings_for_geometry(feature.get("geometry", {})):
             for index, end in enumerate(ring):
@@ -199,7 +213,7 @@ def find_region_for_coordinates(
         geometry = feature.get("geometry")
         if region_code is None or not isinstance(geometry, dict):
             continue
-        if point_in_geometry(longitude, latitude, geometry):
+        if not _outside_bounds(feature, latitude, longitude) and point_in_geometry(longitude, latitude, geometry):
             matching_codes.append(region_code)
     return matching_codes[0] if len(matching_codes) == 1 else None
 
@@ -241,6 +255,7 @@ class LocationPortal:
         self.request_subscription = None
         self._finished = False
         self._lookup_in_progress = False
+        self._fix_timeout = None
 
     def _create_proxy(self, interface, path, on_ready):
         def finished(_source, result, _user_data):
@@ -332,6 +347,14 @@ class LocationPortal:
         if response_code != 0:
             self._fail("Location permission was not granted. Choose your region manually.")
 
+        elif not self._finished:
+            self._fix_timeout = GLib.timeout_add_seconds(30, self._timeout)
+
+    def _timeout(self):
+        self._fix_timeout = None
+        self._fail("Location timed out. Try again or choose your region manually.")
+        return False
+
     def _on_session_signal(self, _proxy, _sender, signal_name, _parameters):
         if signal_name == "Closed" and not self._finished:
             self._fail("Location services closed before finding a region. Choose your region manually.")
@@ -409,6 +432,9 @@ class LocationPortal:
     def close(self):
         """Close the portal session without retaining any received location data."""
         self._finished = True
+        if self._fix_timeout is not None:
+            GLib.source_remove(self._fix_timeout)
+            self._fix_timeout = None
         if self.request_path is not None:
             self._close_handle(self.proxy, self.request_path, self.REQUEST_INTERFACE)
             self._unsubscribe_request()

@@ -4,6 +4,7 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 import logging
 import math
+import os
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from ..find_cheapest_presentation import (
     build_fixed_start_presentation,
 )
 from ..markup import markup
-from ..octopus_api import OctopusApiError
+from ..octopus_api import OctopusApiError, account_refresh, fetch_pages
 from ..price_bands import PRICE_BAND_NEGATIVE, PRICE_BAND_VERSION, get_price_band
 from ..price_cache import (
     PRICE_RETRY_DELAYS_SECONDS,
@@ -28,21 +29,25 @@ from ..price_cache import (
     rates_cover_expected_horizon,
 )
 from ..price_formatting import format_gbp, format_unit_price_gbp
-from ..price_logic import build_dual_register_price_windows, build_fixed_start_price_window, extract_product_code
+from ..price_logic import (
+    build_dual_register_price_windows,
+    build_fixed_start_price_window,
+    current_rate_record,
+    extract_product_code,
+    infer_tariff_type_from_code,
+    normalize_forecast,
+    ordered_prices,
+)
 from ..price_logic import find_cheapest_slot as calculate_cheapest_slot
 from ..price_logic import find_cheapest_timer_slot as calculate_cheapest_timer_slot
 from ..secrets_manager import get_api_key
 from ..uk_time import UK_TIMEZONE, expected_half_hours_for_local_day, is_complete_usage_day
 from ..usage_history import (
+    ACCOUNT_NUMBER_PATTERN,
     USAGE_CACHE_VERSION,
-    build_historical_usage_costs,
-    fetch_daily_usage_archive,
     get_account_data,
-    get_usage_archive_refresh_start,
-    merge_usage_history,
-    recheck_dual_register_costs,
-    refresh_recent_usage_samples,
-    repair_usage_history,
+    refresh_history,
+    validated_usage_cache,
 )
 from ..usage_insights import build_usage_dashboard_data
 from ..usage_presentation import (
@@ -83,7 +88,6 @@ from .setup_window import SetupWindow
 logger = logging.getLogger(__name__)
 USAGE_BACKGROUND_REFRESH_INTERVAL_SECONDS = 6 * 60 * 60
 USAGE_RETRY_INTERVAL_SECONDS = 5 * 60
-PRICE_REFRESH_WATCHDOG_SECONDS = 60
 SUBTLE_ANIMATION_DURATION_MS = 180
 MAIN_VIEW_NAMES = frozenset(("prices", "plan", "usage"))
 
@@ -105,8 +109,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._draw_areas = []
         self._owned_actions = []
         self.settings = Gio.Settings.new("com.nedrichards.octopusagile")
-        if self.settings.get_string("selected-tariff-code") and not self.settings.get_boolean("setup-completed"):
-            self.settings.set_boolean("setup-completed", True)
+        if self.settings.get_string("selected-tariff-code").startswith("E-2R-"):
+            self.settings.set_string("selected-tariff-type", "DUAL")
+        self._price_identity = self._configured_tariff()
+        self._price_blocked = False
+        self._applying_settings = False
+        self._plan_timer_id = None
         self._update_window_title()
 
         self.all_prices = []
@@ -143,12 +151,18 @@ class MainWindow(Adw.ApplicationWindow):
         self._price_synced_at = None
         self._next_price_refresh_at = None
         self._price_retry_attempt = 0
-        self._price_refresh_watchdog_id = None
+        self._clock_fd = None
         self.price_summary_mode = "regular"
         self.price_summary_title = "Loading..."
         self.price_summary_description = "Fetching current electricity price"
         self.price_summary_compact_description = "Fetching current electricity price"
         self.price_summary_css_class = None
+        self._usage_account = self.settings.get_string("octopus-account-number").strip()
+        self._usage_epoch = 0
+        self._pending_usage = None
+        self._usage_dialog = None
+        self._usage_memory = None
+        self._validated_history = None
         self.usage_refresh_in_progress = False
         self.usage_refresh_attempted = False
         self._usage_refresh_retry_after = 0
@@ -187,6 +201,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._connect_signal(self, "unrealize", self._on_destroy)
         self._connect_signal(self, "close-request", self._on_close_request)
         self._connect_signal(self, "notify::visible", self.on_visibility_change)
+        self._connect_signal(self, "notify::is-active", self.on_visibility_change)
         self._connect_signal(self, "notify::default-width", self.on_window_width_changed)
         self._connect_signal(self, "notify::default-height", self.on_window_width_changed)
         self._connect_signal(self, "notify::maximized", self.on_window_state_changed)
@@ -200,43 +215,67 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.create_actions()
         self.setup_ui()
-        self._update_usage_insights()
+        self._refresh_adaptive_layout()
         if self._needs_setup():
             GLib.idle_add(self.on_first_run)
         else:
+            if self.main_view_stack.get_visible_child_name() == "usage":
+                self._update_usage_insights()
             self.refresh_usage_history_background()
             self.refresh_price()
-        self.schedule_next_ui_update()
-        self.schedule_next_data_fetch()
+            self.schedule_next_ui_update()
 
     def schedule_next_ui_update(self):
-        now = datetime.now(UK_TIMEZONE)
-        if now.minute < 30:
-            next_update = now.replace(minute=30, second=0, microsecond=0)
-        else:
-            next_update = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+        """Use one absolute deadline for half-hours, release and retries."""
+        if self._ui_update_timer_id:
+            GLib.source_remove(self._ui_update_timer_id)
+            self._ui_update_timer_id = None
+        if self._closed or self._needs_setup():
+            return
+        now = datetime.now(UTC)
+        boundary = get_price_request_period(now)[0] + timedelta(minutes=30)
+        due = self._next_price_refresh_at
+        deadline = min(boundary, due) if due and due > now else boundary
+        self._next_boundary = boundary
+        # CLOCK_REALTIME counts suspend time. A discontinuous clock change
+        # makes the descriptor readable even if the deadline moved away.
+        if hasattr(os, "timerfd_create"):
+            try:
+                if self._clock_fd is None:
+                    self._clock_fd = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK)
+                os.timerfd_settime(self._clock_fd, flags=os.TFD_TIMER_ABSTIME | os.TFD_TIMER_CANCEL_ON_SET,
+                                   initial=deadline.timestamp())
+                self._ui_update_timer_id = GLib.unix_fd_add_full(
+                    GLib.PRIORITY_DEFAULT, self._clock_fd, GLib.IOCondition.IN, self._clock_ready,
+                )
+                return
+            except OSError:
+                if self._clock_fd is not None:
+                    os.close(self._clock_fd)
+                    self._clock_fd = None
+        delay = math.ceil((deadline - now).total_seconds() * 1000)
+        self._ui_update_timer_id = GLib.timeout_add(max(1, delay), self._on_ui_update_timer)
 
-        delay = (next_update - now).total_seconds()
-        self._ui_update_timer_id = GLib.timeout_add_seconds(max(1, int(delay)), self._on_ui_update_timer)
+    def _clock_ready(self, fd, _condition, *_args):
+        try:
+            os.read(fd, 8)
+        except OSError:
+            self._next_boundary = datetime.now(UTC)
+        return self._on_ui_update_timer()
 
     def _on_ui_update_timer(self):
         self._ui_update_timer_id = None
-        if self._closed:
+        if self._closed or self._needs_setup():
             return False
-        self.update_current_price()
-        if self.main_view_stack.get_visible_child_name() == "usage":
-            self.refresh_usage_history_background()
+        if datetime.now(UTC) >= self._next_boundary:
+            if self.main_view_stack.get_visible_child_name() != "plan":
+                self._invalidate_plan()
+            self.update_current_price()
+            if self.main_view_stack.get_visible_child_name() == "usage":
+                self.refresh_usage_history_background()
+        self._on_data_fetch_timer()
         self.schedule_next_ui_update()
         return False
-
-    def schedule_next_data_fetch(self):
-        self._next_price_refresh_at = next_price_release_check(datetime.now(UK_TIMEZONE))
-        logger.debug("Next scheduled price refresh: %s", self._next_price_refresh_at.isoformat())
-        if self._price_refresh_watchdog_id is None:
-            self._price_refresh_watchdog_id = GLib.timeout_add_seconds(
-                PRICE_REFRESH_WATCHDOG_SECONDS,
-                self._on_data_fetch_timer,
-            )
 
     def _on_data_fetch_timer(self):
         now = datetime.now(UK_TIMEZONE)
@@ -256,7 +295,7 @@ class MainWindow(Adw.ApplicationWindow):
         if network_available:
             self._on_data_fetch_timer()
             self._usage_refresh_retry_after = 0
-            if self.main_view_stack.get_visible_child_name() == "usage":
+            if self.main_view_stack.get_visible_child_name() == "usage" and not self._needs_setup():
                 self.refresh_usage_history_background()
 
     def _schedule_price_refresh_after_result(self, outcome):
@@ -418,6 +457,7 @@ class MainWindow(Adw.ApplicationWindow):
         heading.append(icon)
         title_label = Gtk.Label.new(title)
         title_label.set_halign(Gtk.Align.START)
+        title_label.set_wrap(True)
         title_label.add_css_class("caption")
         title_label.add_css_class("dim-label")
         heading.append(title_label)
@@ -425,6 +465,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         value_label = Gtk.Label.new("—")
         value_label.set_halign(Gtk.Align.START)
+        value_label.set_wrap(True)
         value_label.add_css_class("usage-metric-value")
         card.append(value_label)
 
@@ -483,12 +524,27 @@ class MainWindow(Adw.ApplicationWindow):
         about_dialog.present(self)
 
     def on_visibility_change(self, *args):
-        if self.is_visible():
-            self._refresh_adaptive_layout()
-            if not self._needs_setup():
-                self.refresh_price()
-                if self.main_view_stack.get_visible_child_name() == "usage":
-                    self.refresh_usage_history_background()
+        if self._closed:
+            return
+        if not self.is_visible() or not self.is_active():
+            if self._plan_timer_id:
+                GLib.source_remove(self._plan_timer_id)
+                self._plan_timer_id = None
+            return
+        self._queue_adaptive_layout()
+        if self._needs_setup():
+            return
+        self._on_data_fetch_timer()
+        now = datetime.now(UTC)
+        if (self.current_price_data and not self.current_price_data["valid_from"] <= now < self.current_price_data["valid_to"]
+                or self.all_prices and not self.current_price_data and not self._price_blocked):
+            self._invalidate_plan()
+            self.update_current_price()
+        if self.main_view_stack.get_visible_child_name() == "usage":
+            self.refresh_usage_history_background()
+        elif self.main_view_stack.get_visible_child_name() == "plan":
+            self._update_plan_comparison()
+        self.schedule_next_ui_update()
 
     def on_quit_action(self, action, param):
         """
@@ -496,23 +552,29 @@ class MainWindow(Adw.ApplicationWindow):
         """
         self.get_application().quit()
 
+    @staticmethod
+    def _draft_settings():
+        draft = Gio.Settings.new("com.nedrichards.octopusagile")
+        draft.delay()
+        return draft
+
     def on_preferences_action(self, action, param):
         """
         Opens the Preferences window.
         """
         if not self.preferences_window:
-            self.preferences_window = PreferencesDialog(settings=self.settings)
+            self.preferences_window = PreferencesDialog(settings=self._draft_settings(), refresh_usage=self._recheck_older_usage)
             self._connect_signal(self.preferences_window, "closed", self.on_preferences_hidden)
 
         if self.preferences_window._closed:
-            self.preferences_window._set_auto_detect_button_state(True)
-            self.preferences_window._set_auto_detect_status("")
-            self.preferences_window._closed = False
-            self.preferences_window.when_credentials_saved(
-                lambda _saved: self.preferences_window.load_tariffs_and_regions()
-                if not self.preferences_window._closed else None
-            )
+            # A keyring operation is still completing. Reopen from live settings afterwards.
+            self.preferences_window.when_credentials_saved(self._reopen_preferences)
+            return
         self.preferences_window.present(self)
+
+    def _reopen_preferences(self, saved):
+        if saved and not self._closed and self.preferences_window is None:
+            self.on_preferences_action(None, None)
 
     def on_setup_action(self, action, param):
         self.present_setup_window()
@@ -523,14 +585,34 @@ class MainWindow(Adw.ApplicationWindow):
         """
         window.when_credentials_saved(self._on_preferences_credentials_saved)
 
-    def _on_preferences_credentials_saved(self, _saved):
+    def _on_preferences_credentials_saved(self, saved):
         if self._closed:
             return
-        self.usage_refresh_attempted = False
-        self._usage_refresh_retry_after = 0
-        self._update_usage_insights()
-        self.refresh_usage_history_background()
-        self.refresh_price(force=True)
+        dialog = self.preferences_window
+        account = dialog.settings.get_string("octopus-account-number").strip()
+        invalid = account and not ACCOUNT_NUMBER_PATTERN.fullmatch(account)
+        if not saved or invalid:
+            dialog._closed = False
+            dialog._set_auto_detect_button_state(True)
+            dialog._set_refresh_usage_button_state(True)
+            dialog._set_auto_detect_status(
+                "Enter a valid account number or clear the field to disconnect." if invalid else
+                "Could not save your API key. Check the password store and try again."
+            )
+            dialog.present(self)
+            return
+        key_changed = bool(dialog._credential_revision)
+        self._applying_settings = True
+        try:
+            dialog.settings.apply()
+        finally:
+            self._applying_settings = False
+        self.preferences_window = None
+        self._disconnect_dialog(dialog)
+        self._apply_account_changes(dialog._credential_revision != dialog._usage_revision)
+        if self._configured_tariff() != self._price_identity or (key_changed and self._price_identity[1] == "INTELLIGENT"):
+            self._invalidate_prices()
+            self.refresh_price(force=True)
 
     def on_first_run(self):
         """
@@ -553,7 +635,7 @@ class MainWindow(Adw.ApplicationWindow):
     def present_setup_window(self):
         if not self.setup_window:
             self.setup_window = SetupWindow(
-                settings=self.settings,
+                settings=self._draft_settings(),
                 parent=self,
                 on_complete=self.on_setup_complete,
             )
@@ -563,6 +645,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_setup_closed(self, window):
         window.on_complete = None
+        self._disconnect_dialog(window)
+        self.setup_window = None
+        return False
+
+    def _disconnect_dialog(self, window):
         handlers = []
         for source, handler in self._signal_handlers:
             if source == window:
@@ -570,14 +657,49 @@ class MainWindow(Adw.ApplicationWindow):
             else:
                 handlers.append((source, handler))
         self._signal_handlers = handlers
-        self.setup_window = None
-        return False
 
     def on_setup_complete(self):
-        self.usage_refresh_attempted = False
-        self._update_usage_insights()
-        self.refresh_usage_history_background(force=True)
+        self._applying_settings = True
+        try:
+            self.setup_window.settings.apply()
+        finally:
+            self._applying_settings = False
+        self._apply_account_changes(bool(self.setup_window._credential_revision))
+        if self.main_view_stack.get_visible_child_name() == "usage":
+            self._update_usage_insights()
+        self._invalidate_prices()
         self.refresh_price(force=True)
+        self.schedule_next_ui_update()
+
+    def _configured_tariff(self):
+        return tuple(self.settings.get_string(key) for key in (
+            "selected-tariff-code", "selected-tariff-type", "selected-region-code",
+        ))
+
+    def _invalidate_plan(self):
+        self._plan_generation += 1
+        self._plan_queued = None
+        self._plan_input_signature = None
+        self.best_slot_start_time = self.best_slot_end_time = self.best_slot_average_price = None
+        self.price_chart.set_highlight_range(None, None)
+        self.plan_price_chart.set_highlight_range(None, None)
+        self._clear_plan_comparison()
+
+    def _invalidate_prices(self):
+        self._fetch_generation += 1
+        self._price_identity = self._configured_tariff()
+        self._price_retry_attempt = 0
+        self._price_synced_at = None
+        self._next_price_refresh_at = None
+        self.all_prices = []
+        self.chart_prices = []
+        self.current_price_data = None
+        self.plan_comparison_start_time = None
+        self._invalidate_plan()
+        self._apply_plan_presentation(None, None, None)
+        self._update_price_charts([], -1)
+        self._set_last_updated_label(self.time_label, None)
+        self._refresh_usage_estimate()
 
     def _needs_setup(self):
         return (
@@ -592,29 +714,20 @@ class MainWindow(Adw.ApplicationWindow):
         if key == "selected-tariff-type":
             self._update_window_title()
 
-        if (
-            (self.preferences_window and self.preferences_window.is_visible())
-            or (self.setup_window and self.setup_window.is_visible())
-        ):
+        if self._applying_settings or self._price_identity == self._configured_tariff():
             return
-
-        logger.debug("Setting '%s' changed. Refreshing price data.", key)
-        self.refresh_price()
+        self._invalidate_prices()
+        self.refresh_price(force=True)
 
     def on_usage_account_changed(self, _settings, _key):
-        self.usage_refresh_attempted = False
-        self._usage_refresh_retry_after = 0
-        if not (
-            (self.preferences_window and self.preferences_window.is_visible())
-            or (self.setup_window and self.setup_window.is_visible())
-        ):
-            self._update_usage_insights()
-            self.refresh_usage_history_background()
+        if not self._applying_settings:
+            self._apply_account_changes(False)
 
     def _update_window_title(self):
         tariff_type = self.settings.get_string("selected-tariff-type")
         title = "Agile Rates"
         subtitle = {
+            "DUAL": "Day/night tariff",
             'AGILE': "Agile tariff",
             'GO': "Go tariff",
             'INTELLIGENT': "Intelligent Go tariff",
@@ -729,26 +842,10 @@ class MainWindow(Adw.ApplicationWindow):
         usage_chart_toolbar.set_hexpand(True)
         self.usage_chart_toolbar = usage_chart_toolbar
 
-        usage_period_box = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        usage_period_box.add_css_class("linked")
-        self.usage_period_box = usage_period_box
-        self.usage_recent_button = Gtk.ToggleButton.new_with_label("30 days")
-        self.usage_recent_button.set_active(True)
-        self.usage_seasonal_button = Gtk.ToggleButton.new_with_label("12 months")
-        self.usage_seasonal_button.set_group(self.usage_recent_button)
-        self.usage_two_year_button = Gtk.ToggleButton.new_with_label("24 months")
-        self.usage_two_year_button.set_group(self.usage_recent_button)
-        self.usage_five_year_button = Gtk.ToggleButton.new_with_label("5 years")
-        self.usage_five_year_button.set_group(self.usage_recent_button)
-        self._connect_signal(self.usage_recent_button, "toggled", self.on_usage_period_toggled, "recent")
-        self._connect_signal(self.usage_seasonal_button, "toggled", self.on_usage_period_toggled, "12-months")
-        self._connect_signal(self.usage_two_year_button, "toggled", self.on_usage_period_toggled, "24-months")
-        self._connect_signal(self.usage_five_year_button, "toggled", self.on_usage_period_toggled, "5-years")
-        usage_period_box.append(self.usage_recent_button)
-        usage_period_box.append(self.usage_seasonal_button)
-        usage_period_box.append(self.usage_two_year_button)
-        usage_period_box.append(self.usage_five_year_button)
-        usage_chart_toolbar.append(usage_period_box)
+        self.usage_period_box = Gtk.DropDown.new_from_strings(["30 days", "12 months", "24 months", "5 years"])
+        self.usage_period_box.update_property([Gtk.AccessibleProperty.LABEL], ["Usage chart period"])
+        self._connect_signal(self.usage_period_box, "notify::selected", self.on_usage_period_changed)
+        usage_chart_toolbar.append(self.usage_period_box)
 
         usage_toolbar_spacer = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         usage_toolbar_spacer.set_hexpand(True)
@@ -1401,12 +1498,15 @@ class MainWindow(Adw.ApplicationWindow):
         self._plan_generation += 1
         self._plan_queued = None
         self._usage_analysis_queued = False
-        for name in ("_ui_update_timer_id", "_price_refresh_watchdog_id", "_layout_refresh_id",
-                     "_usage_loading_delay_id"):
+        for name in ("_ui_update_timer_id", "_layout_refresh_id",
+                     "_usage_loading_delay_id", "_plan_timer_id"):
             source = getattr(self, name, None)
             if source:
                 GLib.source_remove(source)
                 setattr(self, name, None)
+        if self._clock_fd is not None:
+            os.close(self._clock_fd)
+            self._clock_fd = None
         for widget, callback in self._fade_animation_sources.values():
             widget.remove_tick_callback(callback)
         self._fade_animation_sources.clear()
@@ -1694,12 +1794,19 @@ class MainWindow(Adw.ApplicationWindow):
         self._queue_adaptive_layout()
 
         visible_page = stack.get_visible_child_name()
+        if self._plan_timer_id:
+            GLib.source_remove(self._plan_timer_id)
+            self._plan_timer_id = None
         if visible_page in MAIN_VIEW_NAMES and not getattr(
             self,
             "_suppress_main_view_save",
             False,
         ):
             self.settings.set_string("selected-main-view", visible_page)
+        if self._needs_setup():
+            return
+        if visible_page != "plan" and self.best_slot_start_time and self.best_slot_start_time < datetime.now(UTC):
+            self._invalidate_plan()
         if visible_page == "usage":
             self._update_usage_insights()
             self.refresh_usage_history_background()
@@ -1733,10 +1840,8 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self._update_usage_insights()
 
-    def on_usage_period_toggled(self, button, mode):
-        if not button.get_active():
-            return
-
+    def on_usage_period_changed(self, dropdown, _pspec):
+        mode = ("recent", "12-months", "24-months", "5-years")[dropdown.get_selected()]
         self.usage_period_mode = mode
         seasonal = mode != "recent"
         self.usage_energy_cost_button.set_sensitive(
@@ -1787,10 +1892,14 @@ class MainWindow(Adw.ApplicationWindow):
     def find_cheapest_slot(self, duration_hours, start_within_hours):
         if self._closed:
             return
-        now = datetime.now(UTC).replace(second=0, microsecond=0)
+        now = datetime.now(UTC)
+        if self.plan_comparison_start_time is not None and self.plan_comparison_start_time + timedelta(minutes=30) <= now:
+            self.plan_comparison_start_time = None
         prices = tuple(self.all_prices)
-        signature = (duration_hours, start_within_hours, now, self.plan_comparison_start_time,
+        signature = (duration_hours, start_within_hours, now.replace(microsecond=0), self.plan_comparison_start_time,
                      self._get_price_data_signature(prices))
+        if prices and self.is_active() and self._plan_timer_id is None and self.main_view_stack.get_visible_child_name() == "plan":
+            self._plan_timer_id = GLib.timeout_add_seconds(60, self._refresh_visible_plan)
         if signature == self._plan_input_signature:
             return
         self._plan_input_signature = signature
@@ -1801,6 +1910,14 @@ class MainWindow(Adw.ApplicationWindow):
             self._plan_queued = request
             return
         self._start_plan_calculation(request)
+
+    def _refresh_visible_plan(self):
+        if (self._closed or not self.is_active() or not self.is_visible() or not self.all_prices
+                or self.main_view_stack.get_visible_child_name() != "plan"):
+            self._plan_timer_id = None
+            return False
+        self._update_plan_comparison()
+        return True
 
     def _start_plan_calculation(self, request):
         self._plan_in_progress = True
@@ -1818,6 +1935,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     @staticmethod
     def _build_plan_presentation(prices, now, duration_hours, start_within_hours, comparison_start):
+        prices = ordered_prices(prices)
         cheapest_slot = calculate_cheapest_slot(
             prices,
             now,
@@ -1849,9 +1967,9 @@ class MainWindow(Adw.ApplicationWindow):
         if presentation:
             presentation["average_price_gbp"] = cheapest_slot["average_price_gbp"]
         comparison = None
-        if presentation and comparison_start is not None:
-            slot = build_fixed_start_price_window(prices, comparison_start, duration_hours)
-            comparison = build_fixed_start_presentation(slot, cheapest_slot["average_price_gbp"])
+        if presentation and comparison_start is not None and comparison_start + timedelta(minutes=30) > now:
+            slot = build_fixed_start_price_window(prices, max(now, comparison_start), duration_hours)
+            comparison = build_fixed_start_presentation(slot, cheapest_slot["average_price_gbp"], now)
         return presentation, comparison
 
     def _finish_plan_calculation(self, generation, presentation, comparison, comparison_start):
@@ -1896,7 +2014,7 @@ class MainWindow(Adw.ApplicationWindow):
             best_slot_end_time,
             presentation["highlight_label"],
         )
-        if comparison_start is None:
+        if comparison_start is None and (not was_visible or self.best_slot_start_time != best_slot_start_time) and not self.plan_price_chart.has_focus():
             self._scroll_chart_to_time(best_slot_start_time)
 
         self.best_slot_result_label.set_text(presentation["best_window_text"])
@@ -1968,7 +2086,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _find_chart_index_for_time(self, target_time):
         for index, price in enumerate(self.chart_prices):
-            if price['valid_from'] == target_time:
+            if price['valid_from'] <= target_time < price['valid_to']:
                 return index
 
         for index, price in enumerate(self.chart_prices):
@@ -2001,6 +2119,7 @@ class MainWindow(Adw.ApplicationWindow):
         Sets the UI to a loading state.
         """
         setup_issue = self._get_price_setup_issue()
+        self._price_blocked = bool(setup_issue)
         if setup_issue:
             title, description = setup_issue
             self._show_price_setup_issue(title, description)
@@ -2034,7 +2153,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         thread = threading.Thread(
             target=self.fetch_price_data,
-            kwargs={'force': force, 'request_id': request_id}
+            kwargs={'force': force, 'request_id': request_id, 'identity': self._price_identity}
         )
         thread.daemon = True
         thread.start()
@@ -2053,16 +2172,30 @@ class MainWindow(Adw.ApplicationWindow):
             return False
 
         if is_current:
+            # A request started before publication can finish after the release
+            # deadline. Do not advance to tomorrow with yesterday’s horizon.
+            if (outcome == "complete" and self._price_synced_at
+                    and next_price_release_check(self._price_synced_at) <= datetime.now(UTC)):
+                outcome = "incomplete"
             self._schedule_price_refresh_after_result(outcome)
+            self.schedule_next_ui_update()
         return False
 
     def _is_current_fetch(self, request_id):
         return not getattr(self, "_closed", False) and request_id == self._fetch_generation
 
-    def _apply_processed_prices(self, processed_prices, request_id, synced_at=None):
+    def _apply_processed_prices(self, processed_prices, request_id, synced_at=None, incomplete=False):
         if not self._is_current_fetch(request_id):
             return False
 
+        if incomplete:
+            now = datetime.now(UTC)
+            by_start = {p["valid_from"]: p for p in self.all_prices if p["valid_to"] > now}
+            by_start.update((p["valid_from"], p) for p in processed_prices)
+            processed_prices = [by_start[start] for start in sorted(by_start)]
+        if self.main_view_stack.get_visible_child_name() != "plan" and processed_prices != self.all_prices:
+            self._invalidate_plan()
+        self._price_blocked = False
         self.all_prices = processed_prices
         if synced_at is not None:
             self._price_synced_at = synced_at
@@ -2081,33 +2214,33 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             return False
 
+        self._invalidate_prices()
+        self._price_blocked = True
         self.show_error(error_message)
         return False
 
-    def fetch_price_data(self, force=False, request_id=None):
+    def fetch_price_data(self, force=False, request_id=None, identity=None):
         """
         Fetches and processes electricity price data from the Octopus Energy API.
         """
-        setup_issue = self._get_price_setup_issue(check_api_key=True)
-        if setup_issue:
-            title, description = setup_issue
-            GLib.idle_add(self._show_price_setup_issue_if_current, title, description, request_id)
-            GLib.idle_add(self._finish_price_refresh, request_id)
-            return
-
         outcome = "permanent-error"
         synced_at = None
         try:
-            selected_tariff_code = self.settings.get_string("selected-tariff-code")
-            tariff_type = self.settings.get_string("selected-tariff-type")
+            selected_tariff_code, tariff_type, _region = identity
+            api_key = get_api_key() if tariff_type == "INTELLIGENT" else None
+            if tariff_type == "INTELLIGENT" and not api_key:
+                GLib.idle_add(self._show_price_setup_issue_if_current, "API Key Required",
+                              "Add your Intelligent Go API key in setup or Preferences.", request_id)
+                return
             product_code = extract_product_code(selected_tariff_code)
 
             now = datetime.now(UTC)
-            rates_cache_key = build_rates_cache_key(selected_tariff_code, now)
+            rates_cache_key = "dated_" + build_rates_cache_key(selected_tariff_code, now)
 
             raw_rates = None
             if not force:
                 cached_data, cache_mtime_ts = self.cache_manager.get(rates_cache_key)
+                cached_data = normalize_forecast(cached_data) if isinstance(cached_data, list) else []
                 if cached_data and cache_mtime_ts:
                     cache_mtime = datetime.fromtimestamp(cache_mtime_ts, tz=UTC)
                     if not is_rates_cache_stale(cache_mtime, now, cached_data, tariff_type):
@@ -2116,6 +2249,8 @@ class MainWindow(Adw.ApplicationWindow):
                         synced_at = cache_mtime
                         outcome = "complete"
                     else:
+                        if not self.all_prices:
+                            self._process_and_set_prices(cached_data, request_id, cache_mtime)
                         logger.debug("Stale cache, will refetch.")
 
             if not raw_rates:
@@ -2127,8 +2262,7 @@ class MainWindow(Adw.ApplicationWindow):
 
                 # Use basic auth for intelligent go if API key is provided
                 auth = None
-                api_key = get_api_key()
-                if api_key and tariff_type == 'INTELLIGENT':
+                if api_key:
                     from requests.auth import HTTPBasicAuth
                     auth = HTTPBasicAuth(api_key, '')
 
@@ -2151,20 +2285,29 @@ class MainWindow(Adw.ApplicationWindow):
                 else:
                     response.raise_for_status()
                     data = response.json()
-                    raw_rates = self._filter_half_hour_rates(data.get('results', []))
-                self.cache_manager.set(rates_cache_key, raw_rates)
+                    records = data.get("results", [])
+                    if data.get("next"):
+                        records.extend(fetch_pages(data["next"], api_key=api_key))
+                    raw_rates = records
+                if tariff_type == "AGILE":
+                    raw_rates = normalize_forecast(raw_rates)
+                    raw_rates = [r for r in raw_rates if period_from <= datetime.fromisoformat(r["valid_from"]) < period_to]
+                else:
+                    raw_rates = normalize_forecast(raw_rates, (period_from, period_to))
                 synced_at = now
                 outcome = (
                     "complete"
                     if rates_cover_expected_horizon(raw_rates, now, tariff_type)
                     else "incomplete"
                 )
+                if outcome == "complete":
+                    self.cache_manager.set(rates_cache_key, raw_rates)
 
             if not self._is_current_fetch(request_id):
                 return
 
             if raw_rates:
-                self._process_and_set_prices(raw_rates, request_id, synced_at)
+                self._process_and_set_prices(raw_rates, request_id, synced_at, incomplete=outcome == "incomplete")
             else:
                 outcome = "retryable-error"
                 GLib.idle_add(
@@ -2174,7 +2317,7 @@ class MainWindow(Adw.ApplicationWindow):
                     True,
                 )
 
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, OctopusApiError, ValueError, TypeError, AttributeError) as e:
             status_code = getattr(getattr(e, "response", None), "status_code", None)
             outcome = (
                 "retryable-error"
@@ -2245,46 +2388,20 @@ class MainWindow(Adw.ApplicationWindow):
         detail = payload.get("detail", "")
         return detail if isinstance(detail, str) else ""
 
-    @staticmethod
-    def _filter_half_hour_rates(rates):
-        filtered_rates_dict = {}
-        for rate in rates:
-            try:
-                valid_from = datetime.fromisoformat(rate['valid_from'])
-                valid_to = datetime.fromisoformat(rate['valid_to'])
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue
-            if valid_to - valid_from == timedelta(minutes=30):
-                filtered_rates_dict[rate['valid_from']] = rate
-        return sorted(filtered_rates_dict.values(), key=lambda x: x['valid_from'])
-
     def _fetch_dual_register_rates(self, product_code, tariff_code, now, auth):
-        day_rates = self._fetch_tariff_endpoint(product_code, tariff_code, "day-unit-rates", auth)
-        night_rates = self._fetch_tariff_endpoint(product_code, tariff_code, "night-unit-rates", auth)
-        return build_dual_register_price_windows(
-            day_rates,
-            night_rates,
-            now - timedelta(days=1),
-            now + timedelta(days=4),
-        )
-
-    @staticmethod
-    def _fetch_tariff_endpoint(product_code, tariff_code, endpoint, auth, period_from=None, period_to=None):
-        url = f"https://api.octopus.energy/v1/products/{product_code}/electricity-tariffs/{tariff_code}/{endpoint}/"
-        params = {'page_size': 1500}
-        if period_from:
-            params['period_from'] = MainWindow._format_octopus_datetime(period_from)
-        if period_to:
-            params['period_to'] = MainWindow._format_octopus_datetime(period_to)
-        response = requests.get(url, params=params, timeout=10, auth=auth)
-        response.raise_for_status()
-        return response.json().get('results', [])
+        start, end = get_price_request_period(now)
+        registers = []
+        for endpoint in ("day-unit-rates", "night-unit-rates"):
+            url = f"https://api.octopus.energy/v1/products/{product_code}/electricity-tariffs/{tariff_code}/{endpoint}/"
+            url += f"?period_from={self._format_octopus_datetime(start)}&period_to={self._format_octopus_datetime(end)}&page_size=1500"
+            registers.append(list(fetch_pages(url, api_key=auth.username if auth else None)))
+        return build_dual_register_price_windows(*registers, start, end)
 
     @staticmethod
     def _format_octopus_datetime(value):
         return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def _get_price_setup_issue(self, check_api_key=False):
+    def _get_price_setup_issue(self):
         tariff_code = self.settings.get_string("selected-tariff-code")
         tariff_type = self.settings.get_string("selected-tariff-type")
 
@@ -2300,22 +2417,21 @@ class MainWindow(Adw.ApplicationWindow):
                 "No tariff is selected. Open setup and choose your tariff manually or connect your account.",
             )
 
-        inferred_type = self._infer_tariff_type_from_code(tariff_code)
+        inferred_type = infer_tariff_type_from_code(tariff_code)
+        if not inferred_type:
+            return "Unsupported tariff", "Choose a supported import tariff in Preferences."
         if tariff_type != inferred_type:
             return (
                 "Check Tariff Settings",
                 f"The selected tariff looks like {self._tariff_type_label(inferred_type)}, but the app is set to {self._tariff_type_label(tariff_type)}. Choose the tariff again in setup.",
             )
 
-        if check_api_key and tariff_type == "INTELLIGENT" and not get_api_key():
-            return (
-                "API Key Required",
-                "Intelligent Go prices need an API key. Add one in setup or Preferences, then load the tariff again.",
-            )
-
         return None
 
     def _show_price_setup_issue(self, title, description):
+        if self.all_prices:
+            self._invalidate_prices()
+        self._price_blocked = True
         self._set_price_summary(
             title,
             description,
@@ -2341,16 +2457,6 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     @staticmethod
-    def _infer_tariff_type_from_code(tariff_code):
-        normalized = tariff_code.upper().replace("_", "-")
-        parts = [part for part in normalized.split("-") if part]
-        if "INTELLI" in normalized or "INTELLIGENT" in normalized:
-            return "INTELLIGENT"
-        if "GO" in parts:
-            return "GO"
-        return "AGILE"
-
-    @staticmethod
     def _tariff_type_label(tariff_type):
         return {
             "AGILE": "Agile",
@@ -2358,33 +2464,25 @@ class MainWindow(Adw.ApplicationWindow):
             "INTELLIGENT": "Intelligent Go",
         }.get(tariff_type, "an unknown tariff type")
 
-    def _process_and_set_prices(self, raw_rates, request_id, synced_at=None):
+    def _process_and_set_prices(self, raw_rates, request_id, synced_at=None, *, incomplete=False):
         """
         Processes raw price data by converting dates and prices, then updates the main price list.
         This centralized processing improves performance by avoiding redundant conversions.
         """
-        processed_prices = []
-        for rate in raw_rates:
-            try:
-                price_gbp = float(rate['value_inc_vat']) / 100.0
-                if not math.isfinite(price_gbp):
-                    raise ValueError("Price must be finite")
-                processed_prices.append({
-                    'valid_from': datetime.fromisoformat(rate['valid_from']),
-                    'valid_to': datetime.fromisoformat(rate['valid_to']),
-                    'price_gbp': price_gbp,
-                })
-            except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                logger.warning("Skipping an invalid rate: %s", type(exc).__name__)
-                continue
-
-        processed_prices.sort(key=lambda price: price['valid_from'])
-        GLib.idle_add(self._apply_processed_prices, processed_prices, request_id, synced_at)
+        processed_prices = [
+            {"valid_from": datetime.fromisoformat(rate["valid_from"]),
+             "valid_to": datetime.fromisoformat(rate["valid_to"]),
+             "price_gbp": rate["value_inc_vat"] / 100}
+            for rate in raw_rates
+        ]
+        GLib.idle_add(self._apply_processed_prices, processed_prices, request_id, synced_at, incomplete)
 
     def update_current_price(self):
         """
         Finds the current price from the pre-processed list and updates the UI.
         """
+        if getattr(self, "_price_blocked", False):
+            return
         if not self.all_prices:
             self._show_current_price_unavailable(
                 "No price data is currently available. The app will retry automatically.",
@@ -2410,12 +2508,12 @@ class MainWindow(Adw.ApplicationWindow):
             current_index_in_chart = 0  # Current price is always the first in the chart view
             self.update_display(current_rate, self.chart_prices, current_index_in_chart)
         else:
-            future_prices = [price for price in self.all_prices if price['valid_to'] > now_utc]
             chart_slot_count = get_chart_slot_count(
                 self.get_width() or self.settings.get_int("window-width")
             )
             self._chart_slot_capacity = chart_slot_count
-            self.chart_prices = future_prices[:chart_slot_count]
+            display_to = now_utc + timedelta(minutes=30 * chart_slot_count)
+            self.chart_prices = [price for price in self.all_prices if now_utc < price["valid_from"] < display_to]
             self._show_current_price_unavailable(
                 "No rate covers the current half-hour. The app will retry automatically.",
                 self.chart_prices,
@@ -2483,7 +2581,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._fade_widget_in(self.chart_scroller)
             self._price_chart_signature = chart_signature
         self.status_label.set_text("")
-        self._update_usage_insights()
+        self._refresh_usage_estimate()
         self.header_refresh_button.set_sensitive(True)
 
     def _update_price_charts(self, chart_prices, current_index):
@@ -2553,6 +2651,12 @@ class MainWindow(Adw.ApplicationWindow):
         if animate:
             self._fade_widget_in(self.price_card_stack)
 
+    def _refresh_usage_estimate(self):
+        insight = self._usage_dashboard_insight
+        if ((self._usage_analysis_in_progress or (insight and not insight["has_complete_costs"]))
+                and self.main_view_stack.get_visible_child_name() == "usage"):
+            self._update_usage_insights()
+
     def _update_usage_insights(self):
         if self._closed:
             return
@@ -2560,40 +2664,51 @@ class MainWindow(Adw.ApplicationWindow):
         if self._usage_analysis_in_progress:
             self._usage_analysis_queued = True
             return
+        account = self.settings.get_string("octopus-account-number").strip()
+        if not account:
+            self._apply_usage_dashboard_result(self._usage_analysis_generation, "", {"state": "account-required"})
+            return
         self._usage_analysis_in_progress = True
         thread = threading.Thread(
             target=self._load_usage_dashboard_background,
             args=(
                 self._usage_analysis_generation,
-                self.settings.get_string("octopus-account-number").strip(),
+                account,
                 self.settings.get_string("selected-tariff-code"),
                 tuple(self.all_prices),
                 self._usage_insights_input_signature,
+                self._usage_dashboard_insight,
             ),
             daemon=True,
         )
         thread.start()
 
-    def _load_usage_dashboard_background(self, generation, account_number, tariff_code, prices, previous_signature):
+    def _load_usage_dashboard_background(
+        self, generation, account_number, tariff_code, prices, previous_signature, previous_insight=None,
+    ):
         result = {"state": "empty"}
         try:
             try:
-                api_key = get_api_key(raise_on_error=True)
+                # Credential changes clear the previous dashboard before a new worker starts.
+                has_key = previous_insight is not None or bool(get_api_key(raise_on_error=True))
             except GLib.Error:
                 result["state"] = "keyring-error"
                 GLib.idle_add(self._apply_usage_dashboard_result, generation, tariff_code, result)
                 return
-            if not api_key:
+            if not has_key:
                 result["state"] = "key-required"
-            elif not account_number:
-                result["state"] = "account-required"
             else:
                 cached_data, cache_mtime = self._get_usage_cache(f"octopus_usage_{account_number}")
                 if cached_data and "samples" in cached_data:
-                    standing, standing_mtime = self.cache_manager.get(f"octopus_standing_charge_{tariff_code}")
-                    signature = (account_number, cache_mtime, cached_data.get("synced_at"),
-                                 cached_data.get("cache_version"), cached_data.get("price_band_version"),
-                                 tariff_code, standing_mtime, self._get_price_data_signature(prices))
+                    signature = (account_number, cache_mtime, cached_data.get("synced_at"))
+                    reuse = previous_insight is not None and previous_signature and signature == previous_signature[:3]
+                    complete = get_complete_daily_costs(cached_data["daily_costs"], cached_data.get("synced_at"))
+                    standing = avg_price = None
+                    if not complete and prices and tariff_code:
+                        records, _ = self.cache_manager.get(f"octopus_standing_charge_{tariff_code}")
+                        standing = current_rate_record([records], datetime.now(UTC))
+                        avg_price = sum(p["price_gbp"] for p in prices) / len(prices)
+                        signature += (tariff_code, avg_price, standing)
                     if signature == previous_signature:
                         result["state"] = "unchanged"
                     else:
@@ -2601,31 +2716,29 @@ class MainWindow(Adw.ApplicationWindow):
                         daily_costs = [dict(day, last_checked=checked_days.get(day.get("date")))
                                        for day in cached_data.get("daily_costs", [])]
                         synced_at = cached_data.get("synced_at")
-                        insight = build_usage_dashboard_data(
-                            cached_data.get("samples", []), synced_at, daily_costs,
-                            cached_data.get("daily_usage_archive", []),
-                        )
-                        avg_price = sum(p["price_gbp"] for p in prices) / len(prices) if prices else 0.25
+                        if reuse:
+                            insight = previous_insight
+                        else:
+                            insight = build_usage_dashboard_data(
+                                cached_data.get("samples", []), synced_at, daily_costs,
+                                cached_data.get("daily_usage_archive", []),
+                            )
+                            insight["complete_cost_count"] = len(complete)
+                            insight["has_complete_costs"] = bool(complete)
+                            insight["chart_series"] = {
+                                (period, mode): get_usage_chart_series(insight, daily_costs, period, mode)
+                                for period, modes in (("recent", ("kwh", "energy_cost_gbp", "total_cost_gbp")),
+                                                      ("12-months", ("kwh",)), ("24-months", ("kwh",)),
+                                                      ("5-years", ("kwh",)))
+                                for mode in modes
+                            }
                         insight = add_usage_cost_insights(
                             insight, synced_at, daily_costs, avg_price,
-                            float(standing.get("value_inc_vat", 0)) / 100 if standing else 0,
+                            float(standing["value_inc_vat"]) / 100 if standing else None,
                         )
-                        insight["complete_cost_count"] = len(get_complete_daily_costs(daily_costs, synced_at))
-                        insight["has_complete_costs"] = any(
-                            day.get("missing_rate_count", 0) == 0
-                            and is_complete_usage_day(day.get("date"), day.get("sample_count", 0))
-                            for day in daily_costs
-                        )
-                        insight["chart_series"] = {
-                            (period, mode): get_usage_chart_series(insight, daily_costs, period, mode)
-                            for period, modes in (("recent", ("kwh", "energy_cost_gbp", "total_cost_gbp")),
-                                                  ("12-months", ("kwh",)), ("24-months", ("kwh",)),
-                                                  ("5-years", ("kwh",)))
-                            for mode in modes
-                        }
-                        result = {"state": "ready", "signature": signature, "insight": insight,
+                        result = {"state": "ready", "signature": signature, "insight": insight, "reuse": reuse,
                                   "daily_costs": daily_costs, "synced_at": synced_at,
-                                  "standing_missing": not standing and bool(tariff_code)}
+                                  "standing_missing": not standing and avg_price is not None}
         except Exception:
             logger.exception("Unable to analyse usage history")
             result["state"] = "error"
@@ -2643,10 +2756,14 @@ class MainWindow(Adw.ApplicationWindow):
                 self._set_usage_updated_label(result["synced_at"])
                 if self.usage_refresh_in_progress:
                     self._set_usage_refreshing_label()
-                self._finish_usage_dashboard_analysis(
-                    generation, result["signature"], result["insight"],
-                    result["daily_costs"], result["synced_at"],
-                )
+                if result["reuse"]:
+                    self._usage_dashboard_insight = result["insight"]
+                    self._update_spend_labels(result["insight"])
+                else:
+                    self._finish_usage_dashboard_analysis(
+                        generation, result["signature"], result["insight"],
+                        result["daily_costs"], result["synced_at"],
+                    )
                 if result["standing_missing"]:
                     self._refresh_standing_charge_background(tariff_code)
             elif state != "unchanged":
@@ -2703,13 +2820,16 @@ class MainWindow(Adw.ApplicationWindow):
         self.cheap_rate_label.set_text(insight["cheap_rate_text"])
         self.cheap_rate_row.set_subtitle(insight["cheap_rate_detail"])
         self.paid_rate_chart.set_history(insight.get("paid_rate_history", []), insight.get("paid_rate_presentation"))
+        self._update_spend_labels(insight)
+        self._update_usage_overview(insight)
+        self._update_usage_chart_series(insight, daily_costs)
+        return False
+
+    def _update_spend_labels(self, insight):
         self.cost_daily_label.set_text(insight["daily_cost_text"])
         self.cost_total_daily_label.set_text(insight["daily_total_cost_text"])
         self.cost_trend_label.set_text(insight["cost_trend_text"])
         self.cost_month_label.set_text(insight["monthly_cost_text"])
-        self._update_usage_overview(insight)
-        self._update_usage_chart_series(insight, daily_costs)
-        return False
 
     def _update_usage_overview(self, insight):
         if self.usage_period_mode != "recent":
@@ -2730,13 +2850,13 @@ class MainWindow(Adw.ApplicationWindow):
                 ),
             )
         else:
-            self.usage_overview_title.set_text("Last 30 complete days")
+            self.usage_overview_title.set_text("Up to 30 complete days")
             self.usage_overview_description.set_text(
                 "A recent baseline that does not count today until it is complete."
             )
             values = (
                 ("average", "Daily average", insight.get("avg_text", "—"), "Up to 30 complete days"),
-                ("change", "Seven-day change", insight.get("trend_text", "—"), "Compared with the previous seven days"),
+                ("change", "Seven-day change", insight.get("trend_text", "—"), "Compared with the previous seven complete days"),
                 ("monthly", "Monthly guide", insight.get("monthly_text", "—"), "Thirty times the daily average"),
                 ("rate", "Cheap-rate use", insight.get("cheap_rate_text", "—"), insight.get("cheap_rate_detail", "")),
             )
@@ -2891,8 +3011,60 @@ class MainWindow(Adw.ApplicationWindow):
         except (TypeError, ValueError):
             return "Unknown"
 
-    def refresh_usage_history_background(self, force=False):
-        if self._closed or self.usage_refresh_in_progress:
+    def _recheck_older_usage(self, dialog, account):
+        self._applying_settings = True
+        try:
+            self.settings.set_string("octopus-account-number", account)
+        finally:
+            self._applying_settings = False
+        self._apply_account_changes(dialog._credential_revision != dialog._usage_revision, start=False)
+        dialog._usage_revision = dialog._credential_revision
+        self._usage_dialog = dialog
+        self.refresh_usage_history_background(force=True, older=True)
+
+    def _apply_account_changes(self, key_changed, *, start=True):
+        account = self.settings.get_string("octopus-account-number").strip()
+        old = self._usage_account
+        if account == old and not key_changed:
+            return
+        self._usage_account = account
+        self._usage_epoch += 1
+        self._usage_memory = None
+        self._validated_history = None
+        self._pending_usage = None
+        if self._usage_dialog:
+            self._usage_dialog._set_refresh_usage_button_state(True)
+            self._usage_dialog._set_usage_status("")
+            self._usage_dialog = None
+        self.usage_refresh_attempted = False
+        self._usage_refresh_retry_after = 0
+        self._set_usage_metric_placeholders()
+        self._set_usage_loading_state()
+        if old and old != account:
+            threading.Thread(target=self._retire_usage, args=(old,)).start()
+        if self.main_view_stack.get_visible_child_name() == "usage":
+            self._update_usage_insights()
+        if start and account:
+            self.refresh_usage_history_background(force=True)
+
+    def _retire_usage(self, account):
+        for cache in (self.usage_cache_manager, self.cache_manager):
+            try:
+                cache.discard(f"octopus_usage_{account}", current=lambda: self._usage_account != account)
+            except OSError:
+                GLib.idle_add(self._report_cache_error)
+
+    def _report_cache_error(self):
+        if not self._closed:
+            self.toast_overlay.add_toast(Adw.Toast.new("Could not remove previous usage history from disk."))
+        return False
+
+    def refresh_usage_history_background(self, force=False, older=False):
+        if self._closed:
+            return False
+        if self.usage_refresh_in_progress:
+            if force:
+                self._pending_usage = older or bool(self._pending_usage)
             return False
         if not force and time.monotonic() < self._usage_refresh_retry_after:
             return False
@@ -2907,7 +3079,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_usage_refreshing_label()
         thread = threading.Thread(
             target=self._refresh_usage_history_background,
-            args=(account_number, force), daemon=True,
+            args=(account_number, force, self._usage_epoch, older), daemon=True,
         )
         thread.start()
         return True
@@ -2921,7 +3093,7 @@ class MainWindow(Adw.ApplicationWindow):
             or "daily_costs" not in cached_data
             or cached_data.get("cache_version") != USAGE_CACHE_VERSION
             or not isinstance(cached_data.get("daily_usage_archive"), list)
-            or not cached_data.get("cost_archive_backfilled")
+            or not (cached_data.get("cost_archive_backfilled") or cached_data.get("archive_retry_at"))
             or cached_data.get("price_band_version") != PRICE_BAND_VERSION
             or not cache_mtime
         ):
@@ -2930,111 +3102,101 @@ class MainWindow(Adw.ApplicationWindow):
         return (time.time() - cache_mtime) < USAGE_BACKGROUND_REFRESH_INTERVAL_SECONDS
 
     def _get_usage_cache(self, cache_key):
-        cached_data, cache_mtime = self.usage_cache_manager.get(cache_key)
-        if cached_data:
-            return cached_data, cache_mtime
-        return self.cache_manager.get(cache_key)
+        memory = self._usage_memory
+        if memory and memory[0] == cache_key:
+            return memory[1:]
+        for cache in (self.usage_cache_manager, self.cache_manager):
+            data, stamp = cache.get(cache_key)
+            if data is not None and (data is self._validated_history or validated_usage_cache(data)):
+                if cache_key == f"octopus_usage_{self._usage_account}":
+                    self._validated_history = data
+                if data.get("sync_from_mtime") and stamp:
+                    data = {**data, "synced_at": datetime.fromtimestamp(stamp, UTC).isoformat()}
+                return data, stamp
+        return None, None
 
-    def _refresh_usage_history_background(self, account_number, force=False):
+    def _refresh_usage_history_background(self, account_number, force, epoch, older):
+        def current():
+            return not self._closed and epoch == self._usage_epoch
+
+        key = f"octopus_usage_{account_number}"
+        published = False
+
+        def publish(data, *, progress=True):
+            nonlocal published
+            if not current():
+                raise OctopusApiError("Account changed.")
+            # Keep the check time out of the payload so identical histories
+            # can advance freshness by touching the file without rewriting it.
+            stored = {**data, "sync_from_mtime": True}
+            stored.pop("synced_at")
+            saved = self.usage_cache_manager.set(key, stored, current=current)
+            if current():
+                self._usage_memory = None if saved else (key, data, time.time())
+                if progress and not published:
+                    GLib.idle_add(self._usage_progress, epoch)
+                    published = True
+            return saved
+
+        updated = failed = False
+        message = ""
         try:
-            if not get_api_key():
-                GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
-                return
             if not force and self._usage_cache_is_fresh(account_number):
-                GLib.idle_add(self._finish_usage_history_background_refresh, False)
                 return
-            cached_data, _cache_mtime = self._get_usage_cache(f"octopus_usage_{account_number}")
-            account_data = get_account_data(account_number)
-            refresh_started_at = datetime.now(UTC)
-            cached_data, batch = refresh_recent_usage_samples(account_data, cached_data, refresh_started_at)
-            if batch.samples:
-                fresh_daily_costs = self._build_historical_usage_costs_for_cache(account_data, batch.samples, batch.mpan)
-                cache_key = f"octopus_usage_{account_number}"
-                if not cached_data:
-                    recent_data = merge_usage_history(
-                        None, batch.samples, fresh_daily_costs,
-                        now=refresh_started_at, meter_identity=batch.meter_identity,
-                    )
-                    self.usage_cache_manager.set(cache_key, recent_data)
-                    GLib.idle_add(self._update_usage_insights)
-                fresh_daily_archive = self._fetch_daily_usage_archive_for_cache(
-                    account_data,
-                    cached_data,
-                    refresh_started_at,
-                    batch.meter_identity,
+            api_key = get_api_key()
+            if not api_key:
+                raise OctopusApiError("No saved key.")
+            cached, _ = self._get_usage_cache(key)
+            with account_refresh(api_key, current):
+                account_data = get_account_data(account_number)
+                data, partial = refresh_history(
+                    account_data, cached, datetime.now(UTC), force=force, older=older, publish=publish, current=current,
                 )
-                refreshed_data = merge_usage_history(
-                    cached_data,
-                    batch.samples,
-                    fresh_daily_costs,
-                    now=datetime.now(UTC),
-                    fresh_daily_archive=fresh_daily_archive,
-                    meter_identity=batch.meter_identity,
-                )
-                try:
-                    refreshed_data = recheck_dual_register_costs(
-                        account_data, cached_data, refreshed_data, batch.mpan, refresh_started_at,
-                    )
-                    refreshed_data = repair_usage_history(account_data, refreshed_data, force=force)
-                except (OctopusApiError, requests.exceptions.RequestException) as exc:
-                    logger.debug("Usage gap recheck failed: %s", type(exc).__name__)
-                self.usage_cache_manager.set(cache_key, refreshed_data)
-                GLib.idle_add(self._finish_usage_history_background_refresh, True)
-            else:
-                GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
-        except OctopusApiError as exc:
-            logger.debug("Background usage refresh failed: %s", type(exc).__name__)
-            GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
-        except requests.exceptions.RequestException as exc:
-            logger.debug("Background usage refresh network error: %s", type(exc).__name__)
-            GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
-        except Exception as exc:  # noqa: BLE001 - Background task boundary reports unexpected failures.
-            logger.debug("Unexpected background usage refresh error: %s", type(exc).__name__)
-            GLib.idle_add(self._finish_usage_history_background_refresh, False, True)
+                if not publish(data, progress=False):
+                    message = "Usage refreshed in memory. Could not save it to disk."
+                elif partial:
+                    message = "Usage refreshed. Some historical readings or prices could not be checked."
+                updated = True
+        except Exception as exc:  # noqa: BLE001 - Worker boundary must release the coordinator.
+            logger.debug("Usage refresh failed: %s", type(exc).__name__)
+            failed = True
+        finally:
+            GLib.idle_add(self._finish_usage_history_background_refresh, updated, failed, epoch, older, message)
 
-    def _build_historical_usage_costs_for_cache(self, account_data, usage_samples, mpan):
-        try:
-            return build_historical_usage_costs(account_data, usage_samples, mpan=mpan)
-        except OctopusApiError as exc:
-            logger.debug("Historical usage cost refresh failed: %s", type(exc).__name__)
-        except requests.exceptions.RequestException as exc:
-            logger.debug("Historical usage cost network error: %s", type(exc).__name__)
-        except Exception as exc:  # noqa: BLE001 - Optional cost enrichment must not fail the refresh.
-            logger.debug("Unexpected historical usage cost error: %s", type(exc).__name__)
-        return None
+    def _usage_progress(self, epoch):
+        if epoch == self._usage_epoch and not self._closed and self.main_view_stack.get_visible_child_name() == "usage":
+            self._update_usage_insights()
+        return False
 
-    def _fetch_daily_usage_archive_for_cache(self, account_data, cached_data, now, meter_identity):
-        try:
-            return fetch_daily_usage_archive(
-                account_data,
-                period_from=get_usage_archive_refresh_start(cached_data, now),
-                now=now,
-                meter_identity=meter_identity,
-            )
-        except OctopusApiError as exc:
-            logger.debug("Seasonal usage refresh failed: %s", type(exc).__name__)
-        except requests.exceptions.RequestException as exc:
-            logger.debug("Seasonal usage network error: %s", type(exc).__name__)
-        except Exception as exc:  # noqa: BLE001 - Optional seasonal enrichment must not fail usage.
-            logger.debug("Unexpected seasonal usage error: %s", type(exc).__name__)
-        return None
-
-    def _finish_usage_history_background_refresh(self, updated, failed=False):
+    def _finish_usage_history_background_refresh(self, updated, failed=False, epoch=None, older=False, message=""):
         self.usage_refresh_in_progress = False
         if self._closed:
             return False
-        self._set_usage_updated_label(self._usage_synced_at)
-        if self._refresh_button_waiting_for_usage and failed:
-            self.toast_overlay.add_toast(Adw.Toast.new(
-                "Usage could not refresh. Your last saved history is still available."
-                if self._usage_dashboard_insight is not None
-                else "Usage could not refresh. Check your connection and account access, then try again."
-            ))
-        if updated or self.main_view_stack.get_visible_child_name() == "usage":
-            self._update_usage_insights()
+        pending = self._pending_usage
+        self._pending_usage = None
+        if (pending is not None and (not older or epoch != self._usage_epoch)
+                and self.refresh_usage_history_background(force=True, older=pending)):
+            return False
         if self._refresh_button_waiting_for_usage:
             self._refresh_button_waiting_for_usage = False
             self.header_refresh_button.set_sensitive(True)
+        if epoch is not None and epoch != self._usage_epoch:
+            return False
+        self._set_usage_updated_label(self._usage_synced_at)
+        if failed:
+            message = ("Usage could not refresh. Your last saved history is still available."
+                       if self._usage_dashboard_insight is not None
+                       else "Usage could not refresh. Check your connection and account access, then try again.")
+        if older and self._usage_dialog:
+            dialog = self._usage_dialog
+            self._usage_dialog = None
+            if not dialog._closed:
+                dialog._set_refresh_usage_button_state(True)
+                dialog._set_usage_status(message or "Usage history refreshed.")
+        elif message and (not failed or self.main_view_stack.get_visible_child_name() == "usage"):
+            self.toast_overlay.add_toast(Adw.Toast.new(message))
+        if self.main_view_stack.get_visible_child_name() == "usage":
+            self._update_usage_insights()
         return False
 
     def _set_usage_metric_placeholders(self):
@@ -3076,13 +3238,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_usage_chart_layout(self._current_usage_chart_width())
         self._queue_usage_chart_static_draw()
 
-    def _has_complete_daily_costs(self, daily_costs):
-        return any(
-            day.get("missing_rate_count", 0) == 0
-            and is_complete_usage_day(day.get("date"), day.get("sample_count", 0))
-            for day in daily_costs
-        )
-
     def _set_usage_cost_graph_controls_enabled(self, enabled):
         enabled = enabled and self.usage_period_mode == "recent"
         self.usage_energy_cost_button.set_sensitive(enabled)
@@ -3099,28 +3254,19 @@ class MainWindow(Adw.ApplicationWindow):
 
         if complete_count:
             self.spending_group.set_title("Historical Spend")
-            if incomplete_days:
-                self.spending_group.set_description(
-                    f"{complete_count} matched days · {incomplete_days} incomplete ignored."
-                )
-            else:
-                self.spending_group.set_description(
-                    f"{complete_count} complete days with matched rates and charges."
-                )
+            totals = sum(day.get("total_cost_gbp") is not None for day in get_complete_daily_costs(daily_costs, synced_at))
+            self.spending_group.set_description(
+                f"{complete_count} days with matched energy rates · {totals} with standing charges · {incomplete_days} incomplete."
+            )
             self.cost_trend_row.set_subtitle(
                 "Compares the latest seven complete matched days with the previous seven."
             )
             return
 
         self.spending_group.set_title("Estimated Spend")
-        if daily_costs:
-            self.spending_group.set_description(
-                "Using average rates; historical matching is incomplete."
-            )
-        else:
-            self.spending_group.set_description(
-                "Using average rates until historical matching is available."
-            )
+        self.spending_group.set_description(
+            "Based on average forecast prices. Totals require a current standing charge."
+        )
         self.cost_trend_row.set_subtitle(
             "Unavailable until historical rates cover 14 complete days."
         )
@@ -3274,6 +3420,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._update_usage_chart_accessible_summary()
 
     def _describe_usage_day_quality(self, day):
+        if day.get("kwh") is None and day.get("energy_cost_gbp") is None:
+            return "No complete data available"
         if day.get("is_month"):
             if day.get("day_count", 0) < day.get("expected_days", 0):
                 return "Partial month"
@@ -3408,6 +3556,10 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             return False
 
+        width = self.usage_chart_area.get_width() - self.usage_chart_margin_left - self.usage_chart_margin_right
+        bar_width = width / len(self.usage_chart_points)
+        left = self.usage_chart_margin_left + self.usage_chart_selected_index * bar_width
+        self.usage_chart_scroller.get_hadjustment().clamp_page(left - 4, left + bar_width + 4)
         return True
 
     def _get_complete_daily_costs(self, daily_costs, synced_at):
@@ -3429,20 +3581,20 @@ class MainWindow(Adw.ApplicationWindow):
         try:
             product_code = extract_product_code(selected_tariff_code)
             url = f"https://api.octopus.energy/v1/products/{product_code}/electricity-tariffs/{selected_tariff_code}/standing-charges/"
-            response = requests.get(url, params={"page_size": 1}, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            if data.get("results"):
-                standing = data["results"][0]
-                self.cache_manager.set(f"octopus_standing_charge_{selected_tariff_code}", standing)
-        except requests.exceptions.RequestException:
+            start, end = get_price_request_period(datetime.now(UTC))
+            url += f"?period_from={self._format_octopus_datetime(start)}&period_to={self._format_octopus_datetime(end)}"
+            standing = current_rate_record(fetch_pages(url), datetime.now(UTC))
+            if standing and self.cache_manager.set(f"octopus_standing_charge_{selected_tariff_code}", standing):
+                GLib.idle_add(self._finish_standing_charge_refresh, selected_tariff_code, True)
+                return
+        except (requests.RequestException, OctopusApiError):
             pass
-        finally:
-            GLib.idle_add(self._finish_standing_charge_refresh, selected_tariff_code)
+        GLib.idle_add(self._finish_standing_charge_refresh, selected_tariff_code, False)
 
-    def _finish_standing_charge_refresh(self, selected_tariff_code):
+    def _finish_standing_charge_refresh(self, selected_tariff_code, saved):
         self._standing_charge_fetches.discard(selected_tariff_code)
-        self._update_usage_insights()
+        if saved and selected_tariff_code == self._price_identity[0]:
+            self._refresh_usage_estimate()
         return False
 
     def on_usage_chart_query_tooltip(self, _widget, x, _y, _keyboard_mode, tooltip):
@@ -3598,7 +3750,7 @@ class MainWindow(Adw.ApplicationWindow):
                     range_values.append(float(energy_cost))
 
         min_value = min(range_values) if range_values else 0.0
-        max_value = max(range_values) if range_values else 1.0
+        max_value = max(0, max(range_values)) if range_values else 1.0
         display_min_value = min(0, min_value)
         value_range = max_value - display_min_value
         if value_range <= 0:
@@ -3677,6 +3829,8 @@ class MainWindow(Adw.ApplicationWindow):
         standing_color = self._mix_colors(fg_rgb, accent_color, 0.18)
 
         for idx, value in enumerate(points):
+            if value is None:
+                continue
             bar_x_start = margin_left + (idx * chart_width) / len(points)
             bar_x_end = margin_left + ((idx + 1) * chart_width) / len(points)
             bar_x = round(bar_x_start)
@@ -4050,7 +4204,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _usage_day_has_lower_confidence(self, day):
         if day.get("is_month"):
             return day.get("day_count", 0) < day.get("expected_days", 0)
-        return bool(day.get("missing_rate_count", 0)) or bool(
+        return day.get("kwh") is None or bool(day.get("missing_rate_count", 0)) or bool(
             day.get("sample_count")
             and not is_complete_usage_day(day.get("date"), day.get("sample_count", 0))
         )

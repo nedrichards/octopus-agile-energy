@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.price_bands import PRICE_BAND_VERSION
+from src.price_logic import normalize_forecast
 from src.ui.main_window import MainWindow
 from src.usage_history import USAGE_CACHE_VERSION
 
@@ -245,7 +246,7 @@ class PriceProcessingTests(unittest.TestCase):
         ]
 
         with patch("src.ui.main_window.GLib.idle_add") as idle_add:
-            MainWindow._process_and_set_prices(SimpleNamespace(_apply_processed_prices=Mock()), raw_rates, 7)
+            MainWindow._process_and_set_prices(SimpleNamespace(_apply_processed_prices=Mock()), normalize_forecast(raw_rates), 7)
 
         processed = idle_add.call_args.args[1]
         self.assertEqual([price["price_gbp"] for price in processed], [0.1, 0.2])
@@ -258,14 +259,14 @@ class PriceProcessingTests(unittest.TestCase):
         self.assertEqual(MainWindow._get_response_detail(response), "")
 
     def test_half_hour_filter_ignores_malformed_and_non_half_hour_records(self):
-        valid = {"valid_from": "2026-07-01T00:00:00Z", "valid_to": "2026-07-01T00:30:00Z"}
+        valid = {"valid_from": "2026-07-01T00:00:00+00:00", "valid_to": "2026-07-01T00:30:00+00:00", "value_inc_vat": 10}
         rates = [
             {"valid_from": "2026-07-01T01:00:00Z", "valid_to": None},
             {"valid_from": "2026-07-01T00:30:00Z", "valid_to": "2026-07-01T01:30:00Z"},
             valid,
         ]
 
-        self.assertEqual(MainWindow._filter_half_hour_rates(rates), [valid])
+        self.assertEqual(normalize_forecast(rates), [valid])
 
 
 class PlanWorkspaceTests(unittest.TestCase):
@@ -307,7 +308,7 @@ class PlanWorkspaceTests(unittest.TestCase):
         stack = Mock()
         stack.get_visible_child_name.return_value = "prices"
         window = SimpleNamespace(
-            _queue_adaptive_layout=Mock(),
+            _queue_adaptive_layout=Mock(), _plan_timer_id=None, _needs_setup=Mock(return_value=False),
             best_slot_start_time=None,
             settings=Mock(),
         )

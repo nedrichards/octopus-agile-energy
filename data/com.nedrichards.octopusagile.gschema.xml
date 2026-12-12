@@ -4,17 +4,17 @@
     <key name="selected-tariff-type" type="s">
       <default>'AGILE'</default>
       <summary>Selected Tariff Type</summary>
-      <description>The type of tariff selected (AGILE, GO, or INTELLIGENT). Defaults to AGILE.</description>
+      <description>The type of tariff selected (AGILE, GO, INTELLIGENT, or DUAL). Defaults to AGILE.</description>
     </key>
     <key name="selected-tariff-code" type="s">
       <default>''</default>
       <summary>Selected Tariff Code</summary>
-      <description>The specific tariff code selected by the user for fetching electricity prices. If empty, the app will attempt to auto-detect a default.</description>
+      <description>The tariff selected during setup or in Preferences. An empty value requires setup.</description>
     </key>
     <key name="selected-region-code" type="s">
       <default>''</default>
       <summary>Selected Region Code</summary>
-      <description>The region code (e.g., '_A', '_B') for the selected tariff. If empty, the app will attempt to auto-detect a default.</description>
+      <description>The region associated with the selected tariff.</description>
     </key>
     <key name="octopus-account-number" type="s">
       <default>''</default>

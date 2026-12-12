@@ -59,7 +59,10 @@ class PreferencesCredentialTests(unittest.TestCase):
 
     def test_close_cancels_location_and_saves_credentials_asynchronously(self):
         location_portal = Mock()
-        window = SimpleNamespace(location_portal=location_portal, _save_api_key_entry=Mock())
+        window = SimpleNamespace(location_portal=location_portal, location_button=Mock(), location_status=Mock(),
+                                 settings=Mock(), _save_api_key_entry=Mock())
+        window.settings.get_string.return_value = ""
+        window._cancel_location = lambda: PreferencesDialog._cancel_location(window)
         PreferencesDialog.on_closed(window, None)
         location_portal.cancel.assert_called_once_with()
         self.assertIsNone(window.location_portal)
@@ -88,38 +91,11 @@ class PreferencesCredentialTests(unittest.TestCase):
         saved(True)
         window.load_tariffs_and_regions.assert_called_once_with()
 
-    @patch("src.ui.preferences_window.threading.Thread")
-    def test_usage_refresh_captures_account_before_starting_worker(self, thread):
-        window = SimpleNamespace(
-            _closed=False, settings=Mock(), _set_usage_status=Mock(), _refresh_usage_history=Mock(),
-        )
+    def test_preferences_uses_the_shared_refresh_coordinator(self):
+        window = SimpleNamespace(_closed=False, settings=Mock(), _set_usage_status=Mock(), refresh_usage=Mock())
         window.settings.get_string.return_value = " A-EXAMPLE "
         PreferencesDialog._start_usage_refresh_after_save(window, True)
-        self.assertEqual(thread.call_args.kwargs["args"], ("A-EXAMPLE",))
-        thread.return_value.start.assert_called_once_with()
-
-    @patch("src.ui.preferences_window.GLib.idle_add")
-    @patch("src.ui.preferences_window.repair_usage_history")
-    @patch("src.ui.preferences_window.merge_usage_history")
-    @patch("src.ui.preferences_window.refresh_recent_usage_samples")
-    @patch("src.ui.preferences_window.get_account_data")
-    def test_usage_refresh_writes_to_the_account_it_fetched(self, account, samples, merge, repair, _idle):
-        window = SimpleNamespace(
-            settings=Mock(), usage_cache_manager=Mock(), _build_historical_usage_costs_for_cache=Mock(),
-            _fetch_daily_usage_archive_for_cache=Mock(), _set_usage_status=Mock(),
-            _set_refresh_usage_button_state=Mock(),
-        )
-        window.settings.get_string.return_value = "A-NEW"
-        window.usage_cache_manager.get.return_value = {"samples": []}, 1
-        samples.return_value = None, SimpleNamespace(samples=[{}], mpan="mpan", meter_identity=("mpan", "serial"))
-        repair.return_value = {"samples": [{}]}
-
-        PreferencesDialog._refresh_usage_history(window, "A-ORIGINAL")
-
-        account.assert_called_once_with("A-ORIGINAL")
-        window.usage_cache_manager.get.assert_called_once_with("octopus_usage_A-ORIGINAL")
-        window.usage_cache_manager.set.assert_called_once_with("octopus_usage_A-ORIGINAL", repair.return_value)
-        merge.assert_called_once()
+        window.refresh_usage.assert_called_once_with(window, "A-EXAMPLE")
 
 
 class SetupCredentialTests(unittest.TestCase):
@@ -214,12 +190,11 @@ class SetupCredentialTests(unittest.TestCase):
         self.assertTrue(window._manual_api_key_dirty)
         self.assertFalse(window._credential_save_pending)
 
-    def test_close_waits_for_save_then_retries_close(self):
+    def test_cancel_does_not_save_unconfirmed_edits(self):
         window = SimpleNamespace(location_portal=None, _account_credential_save_pending=False, _manual_api_key_dirty=True,
-                                 _credential_save_pending=False, _save_manual_api_key_entry=Mock(),
-                                 _close_after_credential_save=Mock())
-        self.assertTrue(SetupWindow.on_close_request(window, None))
-        window._save_manual_api_key_entry.assert_called_once_with(window._close_after_credential_save)
+                                 _credential_save_pending=False, _save_manual_api_key_entry=Mock(), stack=Mock())
+        self.assertFalse(SetupWindow.on_close_request(window, None))
+        window._save_manual_api_key_entry.assert_not_called()
 
 
 if __name__ == "__main__":

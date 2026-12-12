@@ -4,13 +4,12 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 import logging
 import threading
-import time
 
 import requests
 from gi.repository import Adw, GLib, Gtk
 
-from ..octopus_api import OctopusApiError, get_json
-from ..price_logic import build_region_to_tariffs_map, get_tariff_options, infer_tariff_type_from_code
+from ..octopus_api import OctopusApiError, load_tariff_catalogue
+from ..price_logic import get_tariff_options, infer_tariff_type_from_code
 from ..region_location import REGION_CODE_TO_NAME as SHARED_REGION_CODE_TO_NAME
 from ..region_location import LocationPortal
 from ..secrets_manager import get_api_key_async, save_api_key_async
@@ -39,7 +38,8 @@ class SetupWindow(Adw.Window):
         self.on_complete = on_complete
         self._api_key_available = False
         self._account_key_dirty = False
-        self._credentials_loading = True
+        self._credentials_loading = False
+        self._credentials_requested = False
         self._credential_save_pending = False
         self._credential_save_callbacks = []
         self._credential_revision = 0
@@ -54,8 +54,6 @@ class SetupWindow(Adw.Window):
         self._manual_api_key_dirty = False
 
         self.setup_ui()
-        get_api_key_async(weak_callback(self._apply_existing_api_key))
-        self.load_tariffs_and_regions()
         self.connect("close-request", weak_callback(self.on_close_request))
 
     def setup_ui(self):
@@ -235,6 +233,8 @@ class SetupWindow(Adw.Window):
         group.set_title("Tariff")
         box.append(group)
 
+        if self.settings.get_string("selected-tariff-type") == "DUAL":
+            self.TARIFF_TYPES = [*self.TARIFF_TYPES, "Day/night (account)"]
         self.tariff_type_model = Gtk.StringList.new(self.TARIFF_TYPES)
         self.tariff_type_row = Adw.ComboRow.new()
         self.tariff_type_row.set_title("Tariff Type")
@@ -352,6 +352,8 @@ class SetupWindow(Adw.Window):
         self.back_button.set_visible(stack.get_visible_child_name() not in ("welcome", "complete"))
 
     def on_back_clicked(self, _button):
+        self._cancel_location()
+        self._load_generation += 1
         current = self.stack.get_visible_child_name()
         if current in ("account", "manual", "complete"):
             self.stack.set_visible_child_name("welcome")
@@ -376,8 +378,16 @@ class SetupWindow(Adw.Window):
                 selected_region_code = code
                 break
         if selected_region_code:
+            self._cancel_location()
             self.settings.set_string("selected-region-code", selected_region_code)
         self._update_tariff_dropdown()
+
+    def _cancel_location(self):
+        if self.location_portal is not None:
+            self.location_portal.cancel()
+            self.location_portal = None
+            self.location_button.set_sensitive(True)
+            self.location_status.set_label("")
 
     def on_location_suggestion_clicked(self, _button):
         self.location_button.set_sensitive(False)
@@ -386,6 +396,7 @@ class SetupWindow(Adw.Window):
         self.location_portal.start()
 
     def _apply_location_suggestion(self, region_code):
+        self.location_portal = None
         region_name = self.REGION_CODE_TO_NAME.get(region_code)
         if not region_name:
             self._location_suggestion_failed("The location did not match a known electricity region.")
@@ -409,30 +420,31 @@ class SetupWindow(Adw.Window):
         if self.location_portal is not None:
             self.location_portal.cancel()
             self.location_portal = None
-        if self._manual_api_key_dirty or self._credential_save_pending:
-            self._save_manual_api_key_entry(self._close_after_credential_save)
+        if self._credential_save_pending:
             return True
         self._closed = True
         if self.stack.get_visible_child_name() == "complete" and self.on_complete:
             self.on_complete()
         return False
 
-    def _close_after_credential_save(self, saved):
-        if saved:
-            self.close()
-        else:
-            self.manual_status.set_label("Could not save the API key to the password store.")
-
     def on_tariff_selected(self, _row, _pspec):
         selected_index = self.tariff_row.get_selected()
         if 0 <= selected_index < len(self._displayed_tariffs):
             self.settings.set_string("selected-tariff-code", self._displayed_tariffs[selected_index]["code"])
 
+    def _load_credentials(self):
+        if not self._credentials_requested:
+            self._credentials_requested = True
+            self._credentials_loading = True
+            get_api_key_async(weak_callback(self._apply_existing_api_key))
+
     def _show_account_page(self, _button):
         self.stack.set_visible_child_name("account")
+        self._load_credentials()
 
     def _show_manual_page(self, _button):
         self.stack.set_visible_child_name("manual")
+        self.load_tariffs_and_regions()
 
     def _on_account_key_changed(self, _entry):
         self._account_key_dirty = True
@@ -450,15 +462,17 @@ class SetupWindow(Adw.Window):
             self.api_key_entry.handler_block(self._account_key_changed_handler)
             self.api_key_entry.set_text(api_key or "")
             self.api_key_entry.handler_unblock(self._account_key_changed_handler)
-        self._api_key_available = bool(api_key)
+        self._api_key_available = bool(api_key) and not self._manual_api_key_dirty
         self._update_manual_api_section()
-        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
+        if self.stack.get_visible_child_name() == "manual" and self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
             self.load_tariffs_and_regions()
 
     def on_manual_api_key_changed(self, entry):
         self._manual_api_key_dirty = True
+        self._api_key_available = False
+        self._load_generation = getattr(self, "_load_generation", 0) + 1
         if entry.get_text().strip():
-            self.manual_api_status.set_label("API key changed. Load Intelligent Go tariffs to save and continue.")
+            self.manual_api_status.set_label("Load Intelligent Go tariffs to check this key. Finish setup to save it.")
         else:
             self.manual_api_status.set_label("Enter an API key to load Intelligent Go tariffs.")
         self._update_manual_api_section()
@@ -497,14 +511,7 @@ class SetupWindow(Adw.Window):
             callback(saved)
 
     def on_manual_api_reload_clicked(self, _button):
-        self._save_manual_api_key_entry(self._reload_manual_tariffs_after_save)
-
-    def _reload_manual_tariffs_after_save(self, saved):
-        if not saved:
-            self.manual_api_status.set_label("Could not save the API key to the password store.")
-            return
-        if not self._closed:
-            self.load_tariffs_and_regions()
+        self.load_tariffs_and_regions()
 
     def on_validate_account_clicked(self, _button):
         api_key = self.api_key_entry.get_text().strip()
@@ -585,7 +592,7 @@ class SetupWindow(Adw.Window):
     def _apply_verified_account(self, account_number, tariff_code):
         inferred_region_code = f"_{tariff_code.split('-')[-1]}" if "-" in tariff_code else ""
         self._load_generation += 1
-        self.settings.set_string("octopus-account-number", account_number)
+        self.settings.set_string("octopus-account-number", account_number.upper())
         self.settings.set_string("selected-tariff-code", tariff_code)
         if inferred_region_code in self.REGION_CODE_TO_NAME:
             self.settings.set_string("selected-region-code", inferred_region_code)
@@ -600,9 +607,25 @@ class SetupWindow(Adw.Window):
         self.stack.set_visible_child_name("complete")
 
     def on_manual_finish_clicked(self, _button):
-        self._save_manual_api_key_entry(self._finish_manual_setup_after_save)
+        if not self.settings.get_string("selected-tariff-code"):
+            self.manual_status.set_label("Choose a tariff before continuing.")
+            return
+        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
+            if not self.manual_api_key_entry.get_text().strip():
+                self.manual_status.set_label("Add an API key before using Intelligent Go.")
+                return
+            if not self._api_key_available:
+                self.manual_status.set_label("Load Intelligent Go tariffs with this key before continuing.")
+                return
+            self.stack.set_sensitive(False)
+            self.back_button.set_sensitive(False)
+            self._save_manual_api_key_entry(self._finish_manual_setup_after_save)
+        else:
+            self._finish_manual_setup_after_save(True)
 
     def _finish_manual_setup_after_save(self, saved):
+        self.stack.set_sensitive(True)
+        self.back_button.set_sensitive(True)
         if not saved:
             self.manual_status.set_label("Could not save the API key to the password store.")
             return
@@ -611,7 +634,7 @@ class SetupWindow(Adw.Window):
             self.manual_status.set_label("Choose a tariff before continuing.")
             return
 
-        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT" and not self._api_key_available:
+        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT" and not self.manual_api_key_entry.get_text().strip():
             self.manual_status.set_label("Add your API key before using Intelligent Go.")
             return
         if (
@@ -636,22 +659,18 @@ class SetupWindow(Adw.Window):
         self.stack.set_visible_child_name("complete")
 
     def on_finish_clicked(self, _button):
-        self._save_manual_api_key_entry(self._finish_setup_after_save)
-
-    def _finish_setup_after_save(self, saved):
-        if not saved:
-            self.manual_status.set_label("Could not save the API key to the password store.")
-            return
         self.close()
 
     def load_tariffs_and_regions(self):
         self._load_generation += 1
         request_id = self._load_generation
         self._update_manual_api_section()
+        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
+            self._load_credentials()
         if self.settings.get_string("selected-tariff-type") == "INTELLIGENT" and self._credentials_loading:
             self.manual_status.set_label("Loading saved credentials...")
             return
-        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT" and not self._api_key_available:
+        if self.settings.get_string("selected-tariff-type") == "INTELLIGENT" and not self.manual_api_key_entry.get_text().strip():
             self.region_to_tariffs = {}
             self._displayed_tariffs = []
             self.tariff_model = Gtk.StringList.new(["API key required"])
@@ -665,37 +684,15 @@ class SetupWindow(Adw.Window):
         self.tariff_row.set_sensitive(False)
         self.manual_status.set_label("Fetching available tariffs...")
         tariff_type = self.settings.get_string("selected-tariff-type")
-        thread = threading.Thread(target=self._fetch_tariffs, args=(request_id, tariff_type))
+        candidate = self.manual_api_key_entry.get_text().strip() if tariff_type == "INTELLIGENT" else None
+        thread = threading.Thread(target=self._fetch_tariffs, args=(request_id, tariff_type, candidate))
         thread.daemon = True
         thread.start()
 
-    def _fetch_tariffs(self, request_id, tariff_type):
+    def _fetch_tariffs(self, request_id, tariff_type, candidate):
         try:
-            cache_key = "octopus_products_all"
-            url = "https://api.octopus.energy/v1/products/"
-            cached_data, cache_mtime = self.cache_manager.get(cache_key)
-            if cached_data and cache_mtime and (time.time() - cache_mtime) < 86400:
-                data = cached_data
-            else:
-                data = get_json(url, timeout=10)
-                self.cache_manager.set(cache_key, data)
-
-            target_product = self._find_target_product(data, tariff_type)
-            if not target_product:
-                GLib.idle_add(self._show_manual_error, f"No active {tariff_type} tariff found.", request_id)
-                return
-
-            product_url = f"https://api.octopus.energy/v1/products/{target_product['code']}/"
-            product_cache_key = f"octopus_product_{target_product['code']}"
-            cached_product_data, product_cache_mtime = self.cache_manager.get(product_cache_key)
-            if cached_product_data and product_cache_mtime and (time.time() - product_cache_mtime) < 86400:
-                product_details = cached_product_data
-            else:
-                product_details = get_json(product_url, timeout=10, use_api_key=tariff_type == "INTELLIGENT")
-                self.cache_manager.set(product_cache_key, product_details)
-
-            region_to_tariffs = build_region_to_tariffs_map(product_details, self.REGION_CODE_TO_NAME)
-            GLib.idle_add(self._apply_tariff_data, region_to_tariffs, request_id)
+            catalogue = load_tariff_catalogue(self.cache_manager, tariff_type, self.REGION_CODE_TO_NAME, candidate)
+            GLib.idle_add(self._apply_tariff_data, catalogue, request_id)
         except OctopusApiError as e:
             GLib.idle_add(self._show_manual_error, f"{e} Cannot load tariffs.", request_id)
         except requests.exceptions.RequestException:
@@ -712,6 +709,7 @@ class SetupWindow(Adw.Window):
         self._update_tariff_dropdown()
         self.manual_status.set_label("")
         if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
+            self._api_key_available = True
             self.manual_api_status.set_label("Intelligent Go tariffs loaded. Choose your region and tariff.")
         self._update_manual_api_section()
         return False
@@ -770,50 +768,17 @@ class SetupWindow(Adw.Window):
             return
 
         if not is_intelligent:
-            self.manual_finish_button.set_sensitive(True)
+            self.manual_finish_button.set_sensitive(bool(self.settings.get_string("selected-tariff-code")))
             return
 
-        has_key = self._api_key_available
-        self.manual_api_reload_button.set_sensitive(bool(self.manual_api_key_entry.get_text().strip()) or has_key)
-        self.manual_finish_button.set_sensitive(has_key and bool(self.settings.get_string("selected-tariff-code")))
+        has_key = bool(self.manual_api_key_entry.get_text().strip())
+        self.manual_api_reload_button.set_sensitive(has_key)
+        self.manual_finish_button.set_sensitive(self._api_key_available and has_key and bool(self.settings.get_string("selected-tariff-code")))
         if not has_key and not self.manual_api_status.get_label():
             self.manual_api_status.set_label("Enter an API key to load Intelligent Go tariffs.")
 
-    def _find_target_product(self, data, tariff_type):
-        for product in data.get("results", []):
-            if not product.get("available_from") or product.get("available_to"):
-                continue
-            code = product.get("code", "").upper()
-            name = product.get("full_name", "").upper()
-            is_go = self._contains_token(code, "GO") or self._contains_token(name, "GO")
-            is_intelligent = (
-                self._contains_token(code, "INTELLI")
-                or self._contains_token(code, "INTELLIGENT")
-                or self._contains_token(name, "INTELLI")
-                or self._contains_token(name, "INTELLIGENT")
-            )
-            is_export = (
-                self._contains_token(code, "OUTGOING")
-                or self._contains_token(code, "EXPORT")
-                or self._contains_token(name, "OUTGOING")
-                or self._contains_token(name, "EXPORT")
-            )
-
-            if tariff_type == "AGILE" and "AGILE" in code and not is_export:
-                return product
-            if tariff_type == "GO" and is_go and not is_intelligent:
-                return product
-            if tariff_type == "INTELLIGENT" and is_intelligent:
-                return product
-
-        return None
-
     def _extract_active_tariff_code(self, account_data):
         return PreferencesDialog._extract_active_tariff_code(self, account_data)
-
-    @staticmethod
-    def _contains_token(value, token):
-        return PreferencesDialog._contains_token(value, token)
 
     def _get_selected_string(self, combo_row):
         selected = combo_row.get_selected_item()

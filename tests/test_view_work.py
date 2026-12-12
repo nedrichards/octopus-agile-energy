@@ -51,7 +51,7 @@ class ViewWorkTests(unittest.TestCase):
             window = SimpleNamespace(_apply_usage_dashboard_result=Mock())
             with patch("src.ui.main_window.get_api_key", return_value=key, side_effect=error) as lookup, \
                     patch("src.ui.main_window.GLib.idle_add") as idle:
-                MainWindow._load_usage_dashboard_background(window, 1, "", "", (), None)
+                MainWindow._load_usage_dashboard_background(window, 1, "A-EXAMPLE", "", (), None)
             lookup.assert_called_once_with(raise_on_error=True)
             self.assertEqual(idle.call_args.args[3]["state"], state)
 
@@ -59,7 +59,7 @@ class ViewWorkTests(unittest.TestCase):
         window = SimpleNamespace(
             _closed=False, _usage_analysis_generation=0, _usage_analysis_in_progress=False,
             _usage_analysis_queued=False, settings=Mock(), all_prices=[],
-            _usage_insights_input_signature=None, _load_usage_dashboard_background=Mock(),
+            _usage_insights_input_signature=None, _usage_dashboard_insight=None, _load_usage_dashboard_background=Mock(),
         )
         with patch("src.ui.main_window.get_api_key", side_effect=AssertionError("UI keyring I/O")), \
                 patch("src.ui.main_window.threading.Thread") as thread:
@@ -124,14 +124,14 @@ class ViewWorkTests(unittest.TestCase):
         window = SimpleNamespace(
             _closed=False, _fetch_generation=1, _usage_analysis_generation=2, _plan_generation=3,
             _signal_handlers=[], _draw_areas=[], _owned_actions=[],
-            _ui_update_timer_id=4, _price_refresh_watchdog_id=5, _layout_refresh_id=6,
+            _ui_update_timer_id=4, _clock_fd=None, _layout_refresh_id=6,
             _usage_loading_delay_id=10,
             _fade_animation_sources={1: (widget, 7)}, network_monitor=monitor,
             _network_handler_id=8, _style_handlers=[(style, 9)],
         )
         with patch("src.ui.main_window.GLib.source_remove") as remove:
             MainWindow._on_destroy(window)
-        self.assertEqual([call.args[0] for call in remove.call_args_list], [4, 5, 6, 10])
+        self.assertEqual([call.args[0] for call in remove.call_args_list], [4, 6, 10])
         widget.remove_tick_callback.assert_called_once_with(7)
         monitor.disconnect.assert_called_once_with(8)
         style.disconnect.assert_called_once_with(9)
@@ -180,8 +180,8 @@ class ViewWorkTests(unittest.TestCase):
         points, dates, _unit, _days, _rolling = get_usage_chart_series(
             insight, days, graph_mode="energy_cost_gbp",
         )
-        self.assertEqual(dates, ["2026-03-29"])
-        self.assertEqual(points, [-0.5])
+        self.assertEqual(dates, ["2026-03-29", "2026-10-25"])
+        self.assertEqual(points, [-0.5, None])
 
 
 if __name__ == "__main__":
