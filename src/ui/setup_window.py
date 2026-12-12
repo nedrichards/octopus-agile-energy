@@ -15,7 +15,7 @@ from ..region_location import LocationPortal
 from ..secrets_manager import get_api_key_async, save_api_key_async
 from ..usage_history import get_account_data
 from ..utils import CacheManager, weak_callback
-from .preferences_window import PreferencesDialog
+from .preferences_window import PreferencesDialog, action_row, add_location_action, status_label
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class SetupWindow(Adw.Window):
         self.set_transient_for(parent)
         self.set_modal(True)
         self.set_default_size(560, 620)
+        self.set_size_request(320, 320)
 
         self.settings = settings
         self.parent_window = parent
@@ -57,20 +58,22 @@ class SetupWindow(Adw.Window):
         self.connect("close-request", weak_callback(self.on_close_request))
 
     def setup_ui(self):
-        root = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root = Adw.ToolbarView.new()
         header = Adw.HeaderBar.new()
         self.back_button = Gtk.Button.new_from_icon_name("go-previous-symbolic")
         self.back_button.set_tooltip_text("Back")
         self.back_button.add_css_class("flat")
         self.back_button.connect("clicked", weak_callback(self.on_back_clicked))
         header.pack_start(self.back_button)
-        root.append(header)
+        root.add_top_bar(header)
 
         self.stack = Gtk.Stack.new()
         self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         self.stack.connect("notify::visible-child-name", weak_callback(self.on_page_changed))
-        root.append(self.stack)
+        root.set_content(self.stack)
 
+        self.short_window = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-height: 500sp"))
+        self.add_breakpoint(self.short_window)
         self.stack.add_named(self._build_welcome_page(), "welcome")
         self.stack.add_named(self._build_account_page(), "account")
         self.stack.add_named(self._build_manual_page(), "manual")
@@ -79,8 +82,14 @@ class SetupWindow(Adw.Window):
         self.stack.set_visible_child_name("welcome")
         self.on_page_changed(self.stack, None)
 
-    def _build_page(self, title, subtitle=None):
+    def _build_page(self, title, subtitle=None, *, centered=False):
+        page = Gtk.ScrolledWindow.new()
+        page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         clamp = Adw.Clamp.new()
+        page.set_child(clamp)
+        if centered:
+            clamp.set_valign(Gtk.Align.CENTER)
+            clamp.set_maximum_size(460)
         box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         box.set_margin_top(24)
         box.set_margin_bottom(24)
@@ -91,7 +100,10 @@ class SetupWindow(Adw.Window):
         title_label = Gtk.Label.new(title)
         title_label.add_css_class("title-1")
         title_label.set_wrap(True)
-        title_label.set_xalign(0)
+        if centered:
+            title_label.set_justify(Gtk.Justification.CENTER)
+        else:
+            title_label.set_xalign(0)
         box.append(title_label)
 
         if subtitle:
@@ -99,34 +111,35 @@ class SetupWindow(Adw.Window):
             subtitle_label.add_css_class("body")
             subtitle_label.add_css_class("dim-label")
             subtitle_label.set_wrap(True)
-            subtitle_label.set_xalign(0)
+            if centered:
+                subtitle_label.set_justify(Gtk.Justification.CENTER)
+            else:
+                subtitle_label.set_xalign(0)
             box.append(subtitle_label)
 
-        return clamp, box
+        return page, box
 
     def _build_welcome_page(self):
         page, box = self._build_page(
             "Set up your tariff",
-            "Use basic setup for prices only, or connect your account for auto-detection, usage history, and accurate historical spend.",
+            "Connect your Octopus account to find your tariff and see your usage and costs. "
+            "For prices alone, choose your tariff manually.",
+            centered=True,
         )
         box.prepend(self._build_setup_artwork())
 
-        full_button = Gtk.Button.new_with_label("Use My Account")
+        actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER)
+        box.append(actions)
+        full_button = Gtk.Button.new_with_label("Connect Account")
+        full_button.add_css_class("pill")
         full_button.add_css_class("suggested-action")
         full_button.connect("clicked", weak_callback(self._show_account_page))
-        box.append(full_button)
+        actions.append(full_button)
 
         manual_button = Gtk.Button.new_with_label("Choose Tariff Manually")
         manual_button.connect("clicked", weak_callback(self._show_manual_page))
-        box.append(manual_button)
-
-        details = Gtk.Label.new(
-            "Without an API key the app can still show current and upcoming prices. Account setup adds tariff auto-detection, usage history, and historical spend."
-        )
-        details.set_wrap(True)
-        details.set_xalign(0)
-        details.add_css_class("dim-label")
-        box.append(details)
+        manual_button.add_css_class("pill")
+        actions.append(manual_button)
 
         return page
 
@@ -148,42 +161,23 @@ class SetupWindow(Adw.Window):
         artwork.set_size_request(-1, height)
         artwork.set_content_fit(Gtk.ContentFit.CONTAIN)
         artwork.set_accessible_role(Gtk.AccessibleRole.PRESENTATION)
+        self.short_window.add_setter(artwork, "visible", False)
         return artwork
 
     def _build_account_page(self):
         page, box = self._build_page(
             "Connect your account",
-            "Your API key is stored in your desktop password store and is only used for tariff and account API requests.",
+            "Agile Rates keeps your API key in your desktop password store and uses it only for Octopus requests.",
         )
-
-        api_box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        api_box.add_css_class("card")
-        box.append(api_box)
-
-        api_title = Gtk.Label.new("Get an API key")
-        api_title.add_css_class("heading")
-        api_title.set_xalign(0)
-        api_box.append(api_title)
-
-        api_copy = Gtk.Label.new(
-            "Open your Octopus dashboard, go to Developer settings, then generate or copy your API key."
-        )
-        api_copy.set_xalign(0)
-        api_copy.set_wrap(True)
-        api_copy.add_css_class("dim-label")
-        api_box.append(api_copy)
-
-        link = Gtk.LinkButton.new_with_label(
-            "https://octopus.energy/dashboard/developer/",
-            "Open API Dashboard",
-        )
-        link.set_halign(Gtk.Align.START)
-        link.add_css_class("suggested-action")
-        api_box.append(link)
 
         credentials = Adw.PreferencesGroup.new()
-        credentials.set_title("Paste your details")
+        credentials.set_title("Account Details")
         box.append(credentials)
+        link = Gtk.LinkButton.new_with_label(
+            "https://octopus.energy/dashboard/developer/", "Get API Key"
+        )
+        link.set_tooltip_text("Open the Octopus developer dashboard")
+        credentials.set_header_suffix(link)
 
         self.api_key_entry = Adw.PasswordEntryRow.new()
         self.api_key_entry.set_title("API Key")
@@ -195,20 +189,16 @@ class SetupWindow(Adw.Window):
         self.account_entry.set_text(self.settings.get_string("octopus-account-number"))
         credentials.add(self.account_entry)
 
-        detail_help = Gtk.Label.new("Your account number is shown in your online account and on your bill.")
+        detail_help = Gtk.Label.new("Find your account number on your Octopus bill or dashboard.")
         detail_help.set_xalign(0)
         detail_help.set_wrap(True)
         detail_help.add_css_class("dim-label")
         box.append(detail_help)
 
-        self.account_status = Gtk.Label.new("")
-        self.account_status.set_xalign(0)
-        self.account_status.set_wrap(True)
-        self.account_status.add_css_class("dim-label")
-        self.account_status.set_accessible_role(Gtk.AccessibleRole.STATUS)
+        self.account_status = status_label()
         box.append(self.account_status)
 
-        button_box = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        button_box = Adw.WrapBox(child_spacing=8, line_spacing=8)
         button_box.set_halign(Gtk.Align.END)
         box.append(button_box)
 
@@ -226,11 +216,10 @@ class SetupWindow(Adw.Window):
     def _build_manual_page(self):
         page, box = self._build_page(
             "Choose your tariff",
-            "Agile and Go can be set up without account access. Intelligent Go needs an API key for its tariff data.",
+            "Agile and Go work without an account. Intelligent Go requires an API key.",
         )
 
         group = Adw.PreferencesGroup.new()
-        group.set_title("Tariff")
         box.append(group)
 
         if self.settings.get_string("selected-tariff-type") == "DUAL":
@@ -253,20 +242,6 @@ class SetupWindow(Adw.Window):
         self.region_row.connect("notify::selected", weak_callback(self.on_region_selected))
         group.add(self.region_row)
 
-        self.location_button = Gtk.Button.new_with_label("Use My Location")
-        self.location_button.set_tooltip_text("Find my electricity region")
-        self.location_button.connect("clicked", weak_callback(self.on_location_suggestion_clicked))
-        group.add(self.location_button)
-
-        self.location_status = Gtk.Label.new(
-            "Uses your device location to find your electricity region. It is processed locally and is not stored."
-        )
-        self.location_status.set_xalign(0)
-        self.location_status.set_wrap(True)
-        self.location_status.add_css_class("dim-label")
-        self.location_status.set_accessible_role(Gtk.AccessibleRole.STATUS)
-        group.add(self.location_status)
-
         self.tariff_model = Gtk.StringList.new(["Loading..."])
         self.tariff_row = Adw.ComboRow.new()
         self.tariff_row.set_title("Tariff")
@@ -274,76 +249,61 @@ class SetupWindow(Adw.Window):
         self.tariff_handler_id = self.tariff_row.connect("notify::selected", weak_callback(self.on_tariff_selected))
         group.add(self.tariff_row)
 
+        self.location_button, self.location_status = add_location_action(group, self.on_location_suggestion_clicked)
+
         self.manual_api_group = Adw.PreferencesGroup.new()
-        self.manual_api_group.set_title("API Key for Intelligent Go")
-        self.manual_api_group.set_description(
-            "Intelligent Go prices are account-specific, so the API requires a key even when you choose the tariff manually."
-        )
+        self.manual_api_group.set_title("Intelligent Go")
         box.append(self.manual_api_group)
-
         manual_api_link = Gtk.LinkButton.new_with_label(
-            "https://octopus.energy/dashboard/developer/",
-            "Open API Dashboard",
+            "https://octopus.energy/dashboard/developer/", "Get API Key"
         )
-        manual_api_link.set_halign(Gtk.Align.START)
-        self.manual_api_group.add(manual_api_link)
-
-        account_setup_button = Gtk.Button.new_with_label("Use Account Setup Instead")
-        account_setup_button.connect("clicked", weak_callback(self._show_account_page))
-        self.manual_api_group.add(account_setup_button)
+        manual_api_link.set_tooltip_text("Open the Octopus developer dashboard")
+        self.manual_api_group.set_header_suffix(manual_api_link)
 
         self.manual_api_key_entry = Adw.PasswordEntryRow.new()
         self.manual_api_key_entry.set_title("API Key")
         self._manual_key_changed_handler = self.manual_api_key_entry.connect("changed", weak_callback(self.on_manual_api_key_changed))
         self.manual_api_group.add(self.manual_api_key_entry)
 
-        self.manual_api_reload_button = Gtk.Button.new_with_label("Load Intelligent Go Tariffs")
-        self.manual_api_reload_button.set_margin_top(8)
-        self.manual_api_reload_button.connect("clicked", weak_callback(self.on_manual_api_reload_clicked))
+        self.manual_api_reload_button = action_row(
+            "Load Tariffs", "view-refresh-symbolic", self.on_manual_api_reload_clicked
+        )
         self.manual_api_group.add(self.manual_api_reload_button)
-
-        self.manual_api_status = Gtk.Label.new("")
-        self.manual_api_status.set_xalign(0)
-        self.manual_api_status.set_wrap(True)
-        self.manual_api_status.add_css_class("dim-label")
+        self.manual_api_group.add(action_row("Use Account Setup", "avatar-default-symbolic", self._show_account_page))
+        self.manual_api_status = status_label()
+        self.manual_api_status.set_margin_top(8)
         self.manual_api_group.add(self.manual_api_status)
 
-        self.manual_status = Gtk.Label.new("")
-        self.manual_status.set_xalign(0)
-        self.manual_status.set_wrap(True)
-        self.manual_status.add_css_class("dim-label")
+        self.manual_status = status_label()
         box.append(self.manual_status)
-
-        button_box = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        button_box.set_halign(Gtk.Align.END)
-        box.append(button_box)
-
-        self.manual_finish_button = Gtk.Button.new_with_label("Start Using App")
+        self.manual_finish_button = Gtk.Button.new_with_label("Continue")
+        self.manual_finish_button.set_halign(Gtk.Align.END)
         self.manual_finish_button.add_css_class("suggested-action")
         self.manual_finish_button.connect("clicked", weak_callback(self.on_manual_finish_clicked))
-        button_box.append(self.manual_finish_button)
+        box.append(self.manual_finish_button)
 
         self._update_manual_api_section()
         return page
 
     def _build_complete_page(self):
-        page, box = self._build_page("Setup complete", "The recommended next step is to close setup and start using the app.")
+        page, box = self._build_page("Setup complete", centered=True)
         box.prepend(self._build_complete_artwork())
 
         self.complete_summary = Gtk.Label.new("")
-        self.complete_summary.set_xalign(0)
+        self.complete_summary.set_justify(Gtk.Justification.CENTER)
         self.complete_summary.set_wrap(True)
         self.complete_summary.add_css_class("dim-label")
         box.append(self.complete_summary)
 
         self.complete_next_steps = Gtk.Label.new("")
-        self.complete_next_steps.set_xalign(0)
+        self.complete_next_steps.set_justify(Gtk.Justification.CENTER)
         self.complete_next_steps.set_wrap(True)
         box.append(self.complete_next_steps)
 
-        self.finish_button = Gtk.Button.new_with_label("Start Using App")
+        self.finish_button = Gtk.Button.new_with_label("Get Started")
         self.finish_button.add_css_class("suggested-action")
-        self.finish_button.set_hexpand(True)
+        self.finish_button.add_css_class("pill")
+        self.finish_button.set_halign(Gtk.Align.CENTER)
         self.finish_button.connect("clicked", weak_callback(self.on_finish_clicked))
         box.append(self.finish_button)
         return page
@@ -601,7 +561,7 @@ class SetupWindow(Adw.Window):
             f"Detected tariff {tariff_code} from your account."
         )
         self.complete_next_steps.set_label(
-            "Close setup to load prices now. Usage history and historical spend will refresh in the background."
+            "Usage history and costs will refresh in the background."
         )
         self.settings.set_boolean("setup-completed", True)
         self.stack.set_visible_child_name("complete")
@@ -650,11 +610,11 @@ class SetupWindow(Adw.Window):
         )
         if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
             self.complete_next_steps.set_label(
-                "Close setup to load prices now. Add your account number later from Preferences to enable usage history."
+                "Add your account number in Preferences to see usage history."
             )
         else:
             self.complete_next_steps.set_label(
-                "Close setup to load prices now. You can add an API key later from Preferences to enable usage history."
+                "Add your API key and account number in Preferences to see usage history."
             )
         self.stack.set_visible_child_name("complete")
 
@@ -677,7 +637,7 @@ class SetupWindow(Adw.Window):
             self.tariff_row.set_model(self.tariff_model)
             self.tariff_row.set_sensitive(False)
             self.manual_finish_button.set_sensitive(False)
-            self.manual_status.set_label("Add an API key to load Intelligent Go tariffs, or go back and connect your account.")
+            self.manual_status.set_label("")
             if hasattr(self, "manual_api_status"):
                 self.manual_api_status.set_label("Enter an API key, then load Intelligent Go tariffs.")
             return

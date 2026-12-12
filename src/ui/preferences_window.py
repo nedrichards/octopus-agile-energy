@@ -31,6 +31,38 @@ from ..utils import CacheManager, weak_callback
 logger = logging.getLogger(__name__)
 
 
+def action_row(title, icon, callback):
+    row = Adw.ButtonRow.new()
+    row.set_title(title)
+    row.set_start_icon_name(icon)
+    row.connect("activated", weak_callback(callback))
+    return row
+
+
+def status_label():
+    label = Gtk.Label(xalign=0, wrap=True, visible=False)
+    label.set_accessible_role(Gtk.AccessibleRole.STATUS)
+    label.add_css_class("dim-label")
+    label.connect("notify::label", lambda widget, _spec: widget.set_visible(bool(widget.get_label())))
+    return label
+
+
+def add_location_action(group, callback):
+    button = action_row("Use My Location", "find-location-symbolic", callback)
+    group.add(button)
+    notice = Gtk.Label(
+        label="Location is processed on this device and never saved.",
+        xalign=0, wrap=True, margin_top=8,
+    )
+    notice.add_css_class("caption")
+    notice.add_css_class("dim-label")
+    group.add(notice)
+    status = status_label()
+    status.set_margin_top(8)
+    group.add(status)
+    return button, status
+
+
 class PreferencesDialog(Adw.PreferencesDialog):
     TARIFF_TYPES: ClassVar[list[str]] = ["Agile", "Go", "Intelligent Go"]
     TARIFF_TYPE_CODES: ClassVar[dict[str, str]] = {
@@ -72,13 +104,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
     def setup_ui(self):
         page = Adw.PreferencesPage.new()
-        page.set_margin_top(28)
-        page.set_margin_bottom(18)
         self.add(page)
 
         group = Adw.PreferencesGroup.new()
         group.set_title("Your Tariff")
-        group.set_description("Configure your tariff and region.")
         page.add(group)
 
         # Tariff Type selection
@@ -106,23 +135,6 @@ class PreferencesDialog(Adw.PreferencesDialog):
         group.add(self.region_row)
         self.region_handler_id = self.region_row.connect("notify::selected", weak_callback(self.on_region_selected))
 
-        self.location_button = Gtk.Button.new_with_label("Use my location")
-        self.location_button.set_margin_top(12)
-        self.location_button.set_tooltip_text("Find my electricity region")
-        self.location_button.connect("clicked", weak_callback(self.on_location_suggestion_clicked))
-        group.add(self.location_button)
-
-        self.location_status = Gtk.Label.new(
-            "Uses your device location to find your electricity region. It is processed locally and is not stored."
-        )
-        self.location_status.set_xalign(0)
-        self.location_status.set_wrap(True)
-        self.location_status.set_margin_top(12)
-        self.location_status.set_margin_bottom(12)
-        self.location_status.add_css_class("dim-label")
-        self.location_status.set_accessible_role(Gtk.AccessibleRole.STATUS)
-        group.add(self.location_status)
-
         # Tariff selection
         self.tariff_model = Gtk.StringList.new(["Loading..."])
         self.tariff_row = Adw.ComboRow.new()
@@ -131,10 +143,12 @@ class PreferencesDialog(Adw.PreferencesDialog):
         group.add(self.tariff_row)
         self.tariff_handler_id = self.tariff_row.connect("notify::selected", weak_callback(self.on_tariff_selected))
 
+        self.location_button, self.location_status = add_location_action(group, self.on_location_suggestion_clicked)
+
         # API Key Section
         api_group = Adw.PreferencesGroup.new()
-        api_group.set_title("API Authentication (Optional)")
-        api_group.set_description("Required for Intelligent Go rates and account features.")
+        api_group.set_title("Octopus Account")
+        api_group.set_description("Intelligent Go requires an API key. Usage history and tariff detection also need your account number.")
         page.add(api_group)
 
         self.api_key_entry = Adw.PasswordEntryRow.new()
@@ -144,43 +158,32 @@ class PreferencesDialog(Adw.PreferencesDialog):
         api_group.add(self.api_key_entry)
 
         self.account_number_row = Adw.EntryRow.new()
-        self.account_number_row.set_title("Account number")
+        self.account_number_row.set_title("Account Number")
         self.account_number_row.set_tooltip_text("Used for account features (e.g. A-12345678)")
         self.account_number_entry = self.account_number_row
         self.account_number_entry.set_text(self.settings.get_string("octopus-account-number"))
         self.account_number_entry.connect("changed", weak_callback(self.on_account_number_changed))
         api_group.add(self.account_number_row)
 
-        self.auto_detect_button = Gtk.Button.new_with_label("Auto-detect tariff from account")
-        self.auto_detect_button.set_margin_top(12)
-        self.auto_detect_button.set_margin_bottom(4)
-        self.auto_detect_button.connect("clicked", weak_callback(self.on_auto_detect_clicked))
+        self.auto_detect_button = action_row("Detect Tariff", "system-search-symbolic", self.on_auto_detect_clicked)
         api_group.add(self.auto_detect_button)
-
-        self.auto_detect_status = Gtk.Label.new("")
-        self.auto_detect_status.set_xalign(0)
-        self.auto_detect_status.add_css_class("dim-label")
-        self.auto_detect_status.set_wrap(True)
-        self.auto_detect_status.set_accessible_role(Gtk.AccessibleRole.STATUS)
+        self.auto_detect_status = status_label()
+        self.auto_detect_status.set_margin_top(8)
         api_group.add(self.auto_detect_status)
 
         usage_group = Adw.PreferencesGroup.new()
-        usage_group.set_title("Usage history")
+        usage_group.set_title("Usage History")
         usage_group.set_description(
-            "Refresh recent usage and recheck up to 14 days of older gaps. Repeat to check further gaps."
+            "Refresh recent readings and check up to 14 missing days. Repeat to check more gaps."
         )
         page.add(usage_group)
 
-        self.refresh_usage_button = Gtk.Button.new_with_label("Recheck older usage history")
-        self.refresh_usage_button.set_margin_top(12)
-        self.refresh_usage_button.connect("clicked", weak_callback(self.on_refresh_usage_clicked))
+        self.refresh_usage_button = action_row(
+            "Recheck Older History", "view-refresh-symbolic", self.on_refresh_usage_clicked
+        )
         usage_group.add(self.refresh_usage_button)
-
-        self.usage_status = Gtk.Label.new("")
-        self.usage_status.set_xalign(0)
-        self.usage_status.add_css_class("dim-label")
-        self.usage_status.set_wrap(True)
-        self.usage_status.set_accessible_role(Gtk.AccessibleRole.STATUS)
+        self.usage_status = status_label()
+        self.usage_status.set_margin_top(8)
         usage_group.add(self.usage_status)
 
     def _apply_existing_api_key(self, api_key):
@@ -450,7 +453,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.region_row.handler_block(self.region_handler_id)
 
         self.region_row.set_sensitive(True)
-        self.region_row.set_subtitle("Select your region to see available tariffs.")
+        self.region_row.set_subtitle("")
 
         selected_region_code = self.settings.get_string("selected-region-code")
         saved_tariff_code = self.settings.get_string("selected-tariff-code")
@@ -561,7 +564,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self.tariff_row.set_model(Gtk.StringList.new([tariff["full_name"] for tariff in tariffs]))
             self.tariff_row.set_selected(selected_index)
             self.tariff_row.set_sensitive(True)
-            self.tariff_row.set_subtitle("Select your tariff from the list.")
+            self.tariff_row.set_subtitle("")
         self.settings.set_string("selected-tariff-code", tariffs[selected_index]["code"])
 
     def _show_load_error(self, message):

@@ -170,6 +170,10 @@ def smoke(resource_path):
     with patch.object(PreferencesDialog, "load_tariffs_and_regions"), \
             patch("src.ui.preferences_window.get_api_key_async"):
         preferences = PreferencesDialog(settings=settings)
+    with patch.object(preferences, "_save_api_key_entry") as save:
+        preferences.auto_detect_button.emit("activated")
+        save.assert_called_once_with(preferences._start_auto_detect_after_save)
+        preferences.auto_detect_button.set_sensitive(True)
     settings.set_string("selected-region-code", "_A")
     region_index = preferences.all_regions.index(preferences.REGION_CODE_TO_NAME["_A"])
     preferences.region_row.set_selected(region_index)
@@ -214,6 +218,12 @@ def smoke(resource_path):
         draft = MainWindow._draft_settings()
         setup = SetupWindow(settings=draft, parent=None)
         load.assert_not_called()
+        assert isinstance(setup.stack.get_visible_child(), Gtk.ScrolledWindow)
+        assert not setup.account_status.get_visible()
+        setup.validate_button.emit("clicked")
+        assert setup.account_status.get_visible()
+        setup.account_status.set_label("")
+        assert not setup.account_status.get_visible()
         setup._show_manual_page(None)
         setup._apply_tariff_data(catalogue, setup._load_generation)
         setup.on_back_clicked(None)
