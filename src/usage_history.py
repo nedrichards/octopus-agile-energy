@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from math import isfinite
 from urllib.parse import quote, urlencode
@@ -8,15 +8,17 @@ from urllib.parse import quote, urlencode
 import requests
 
 from .historical_costs import build_daily_costs, build_tariff_periods, get_usage_period, parse_octopus_datetime
-from .octopus_api import OctopusApiError, get_json
+from .octopus_api import OctopusApiError, get_json, page_session
 from .price_bands import PRICE_BAND_VERSION
 from .price_logic import build_dual_register_price_windows, extract_product_code
 from .uk_time import UK_TIMEZONE, is_complete_usage_day
+from .uk_time import sample_start_utc as _parse_sample_start
 from .usage_seasonality import (
     USAGE_ARCHIVE_DAYS,
     build_daily_usage_archive,
     merge_daily_usage_archive,
     should_replace_daily_usage,
+    strongest_days,
 )
 
 USAGE_HISTORY_DAYS = 120
@@ -47,12 +49,12 @@ def fetch_recent_usage_samples(account_data, period_from=None, now=None):
     return _fetch_usage_samples(account_data, period_from, now)
 
 
-def fetch_daily_usage_archive(account_data, period_from=None, now=None, *, meter_identity=None):
+def fetch_daily_usage_archive(account_data, period_from=None, now=None, *, meter_identity=None, failures=None):
     now = now or datetime.now(UTC)
     if period_from is None:
         period_from = now - timedelta(days=USAGE_ARCHIVE_DAYS)
     reading_batch = _fetch_usage_samples(account_data, period_from, now, meter_identity=meter_identity)
-    costs = build_historical_usage_costs(account_data, reading_batch.samples, mpan=reading_batch.mpan)
+    costs = build_historical_usage_costs(account_data, reading_batch.samples, mpan=reading_batch.mpan, failures=failures)
     return _build_daily_archive(reading_batch.samples, costs)
 
 
@@ -226,8 +228,7 @@ def get_usage_repair_ranges(cached_data, now=None, force=False, older=False):
         return []
     today = now.astimezone(UK_TIMEZONE).date()
     cutoff = today - timedelta(days=USAGE_ARCHIVE_DAYS if older else USAGE_HISTORY_DAYS)
-    records = {record["date"]: record for record in cached_data["daily_usage_archive"]}
-    records.update({record["date"]: record for record in cached_data["daily_costs"]})
+    records = strongest_days(cached_data["daily_usage_archive"], cached_data["daily_costs"])
     if not records:
         return []
     first_day = max(cutoff, datetime.fromisoformat(min(records)).date())
@@ -263,7 +264,7 @@ def repair_usage_history(account_data, cached_data, now=None, force=False, older
     ranges = get_usage_repair_ranges(cached_data, now, force, older)
     if not ranges:
         return cached_data
-    result = cached_data
+    readings, prices = [], []
     checked = dict(cached_data.get("repair_checked_days", {}))
     for start, end in ranges:
         batch = _fetch_usage_samples(
@@ -275,14 +276,17 @@ def repair_usage_history(account_data, cached_data, now=None, force=False, older
             sample for sample in batch.samples
             if (instant := _parse_sample_start(sample)) is not None and start <= instant < end
         ]
+        batch.samples = samples_for_refresh(cached_data, batch.samples)
         costs = build_historical_usage_costs(account_data, batch.samples, mpan=batch.mpan)
-        archive = _build_daily_archive(batch.samples, costs)
-        result = merge_usage_history(result, batch.samples, costs, now, fresh_daily_archive=archive)
+        readings.extend(batch.samples)
+        prices.extend(costs)
         day = start.date()
         while day < end.date():
             checked[day.isoformat()] = now.isoformat()
             day += timedelta(days=1)
     cutoff = (now.astimezone(UK_TIMEZONE).date() - timedelta(days=USAGE_ARCHIVE_DAYS)).isoformat()
+    result = merge_usage_history(cached_data, readings, prices, now,
+                                 fresh_daily_archive=_build_daily_archive(readings, prices))
     # A bounded repair cannot stand in for the five-year archive backfill.
     result["cost_archive_backfilled"] = bool(cached_data.get("cost_archive_backfilled"))
     result["repair_checked_days"] = {day: stamp for day, stamp in checked.items() if day >= cutoff}
@@ -334,9 +338,12 @@ def _replace_dual_register_costs(account_data, refreshed, mpan, now, affected):
     batch = _fetch_usage_samples(account_data, start, end, meter_identity=refreshed.get("meter_identity"))
     if not batch.samples:
         return refreshed
+    failures = []
     costs_by_date = {
-        day["date"]: day for day in build_historical_usage_costs(account_data, batch.samples, mpan=mpan)
+        day["date"]: day for day in build_historical_usage_costs(account_data, batch.samples, mpan=mpan, failures=failures)
     }
+    if failures:
+        raise OctopusApiError("Incomplete historical tariff recheck.")
 
     def corrected_cost(day):
         cost = costs_by_date.get(day["date"])
@@ -383,6 +390,7 @@ def merge_usage_history(
     if meter_identity is not None and meter_identity != cached_data.get("meter_identity"):
         cached_data = {}
 
+    changed_days = set()
     samples_by_start = {}
     for sample in cached_data.get("samples", []):
         sample_start = _parse_sample_start(sample)
@@ -395,6 +403,8 @@ def merge_usage_history(
         except (TypeError, ValueError):
             continue
         if sample_start is not None and sample_start >= history_start and isfinite(consumption):
+            if samples_by_start.get(sample_start, {}).get("consumption") != consumption:
+                changed_days.add(sample_start.astimezone(UK_TIMEZONE).date().isoformat())
             samples_by_start[sample_start] = sample
 
     merged_samples = [samples_by_start[sample_start] for sample_start in sorted(samples_by_start)]
@@ -403,28 +413,38 @@ def merge_usage_history(
         for sample_start in samples_by_start
     }
 
+    touched = [sample for start, sample in samples_by_start.items()
+               if start.astimezone(UK_TIMEZONE).date().isoformat() in changed_days]
+    totals = {day["date"]: day for day in build_daily_usage_archive(touched)}
     daily_costs_by_date = {
         day.get("date"): day
         for day in cached_data.get("daily_costs", [])
-        if day.get("date") in retained_dates
+        if day.get("date") in retained_dates and day.get("date") not in changed_days
     }
     if fresh_daily_costs is not None:
         for day in fresh_daily_costs:
             day_key = day.get("date")
+            if day_key in totals and day.get("sample_count", 0) < totals[day_key]["sample_count"]:
+                continue
             if day_key in retained_dates and should_replace_daily_usage(daily_costs_by_date.get(day_key, {}), day):
                 daily_costs_by_date[day_key] = day
 
+    archive = [day for day in cached_data.get("daily_usage_archive", [])
+               if day["date"] not in changed_days or day.get("sample_count", 0) > totals[day["date"]]["sample_count"]]
+    incoming = [day for day in (fresh_daily_archive or []) if day["date"] not in totals
+                or day.get("sample_count", 0) >= totals[day["date"]]["sample_count"]]
+    incoming.extend(totals.values())
+    incoming.extend(day for day in fresh_daily_costs or [] if day == daily_costs_by_date.get(day["date"]))
+
     return {
         "meter_identity": meter_identity or cached_data.get("meter_identity"),
+        "archive_before": cached_data.get("archive_before"),
+        "archive_retry_at": cached_data.get("archive_retry_at"),
         "repair_checked_days": cached_data.get("repair_checked_days", {}),
         "repair_synced_at": cached_data.get("repair_synced_at"),
         "samples": merged_samples,
         "daily_costs": [daily_costs_by_date[day] for day in sorted(daily_costs_by_date)],
-        "daily_usage_archive": merge_daily_usage_archive(
-            cached_data.get("daily_usage_archive", []),
-            fresh_daily_archive if fresh_daily_archive is not None else build_daily_usage_archive(fresh_samples),
-            now,
-        ),
+        "daily_usage_archive": merge_daily_usage_archive(archive, incoming, now),
         "cost_archive_backfilled": bool(fresh_daily_archive is not None or cached_data.get("cost_archive_backfilled")),
         "dual_register_costs_rechecked": bool(cached_data.get("dual_register_costs_rechecked")),
         "cache_version": USAGE_CACHE_VERSION,
@@ -435,7 +455,7 @@ def merge_usage_history(
 
 def _compatible_usage_cache(cached_data):
     if (
-        not cached_data
+        not isinstance(cached_data, dict)
         or cached_data.get("cache_version") != USAGE_CACHE_VERSION
         or cached_data.get("price_band_version") != PRICE_BAND_VERSION
         or not isinstance(cached_data.get("samples"), list)
@@ -446,17 +466,59 @@ def _compatible_usage_cache(cached_data):
     return cached_data
 
 
-def _parse_sample_start(sample):
-    value = sample.get("interval_start")
-    if not value:
+def validated_usage_cache(data):
+    if not _compatible_usage_cache(data):
         return None
     try:
-        parsed = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+        if not isinstance(data.get("repair_checked_days", {}), dict):
+            return None
+        for sample in data["samples"]:
+            if not _parse_sample_start(sample) or not isfinite(float(sample["consumption"])):
+                return None
+        for day in [*data["daily_usage_archive"], *data["daily_costs"]]:
+            if date.fromisoformat(day["date"]).isoformat() != day["date"]:
+                return None
+            if not isfinite(float(day["kwh"])):
+                return None
+            if not all(isinstance(day.get(key, 0), int) and 0 <= day.get(key, 0) <= 50
+                       for key in ("sample_count", "missing_rate_count")):
+                return None
+            for key in ("kwh", "energy_cost_gbp", "matched_kwh", "cheap_kwh", "negative_kwh",
+                        "high_kwh", "total_cost_gbp", "standing_charge_gbp"):
+                if day.get(key) is not None and not isfinite(float(day[key])):
+                    return None
+        for key in ("synced_at", "repair_synced_at", "archive_before", "archive_retry_at"):
+            if data.get(key) is not None and datetime.fromisoformat(data[key]).tzinfo is None:
+                return None
+        for key, stamp in data.get("repair_checked_days", {}).items():
+            date.fromisoformat(key)
+            datetime.fromisoformat(stamp)
+        if not isinstance(data.get("sync_from_mtime", False), bool):
+            return None
+        if not isinstance(data.get("cost_archive_backfilled", False), bool):
+            return None
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    return data
+
+
+def samples_for_refresh(cached, samples):
+    """Reprice complete touched days, including slots omitted from a partial response."""
+    fresh = {}
+    for sample in samples:
+        start = _parse_sample_start(sample)
+        try:
+            if start and isfinite(float(sample["consumption"])):
+                fresh[start] = sample
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    if cached:
+        days = {start.astimezone(UK_TIMEZONE).date() for start in fresh}
+        for sample in cached["samples"]:
+            start = _parse_sample_start(sample)
+            if start and start.astimezone(UK_TIMEZONE).date() in days:
+                fresh.setdefault(start, sample)
+    return [fresh[start] for start in sorted(fresh)]
 
 
 def fetch_all_consumption_pages(initial_url):
@@ -467,7 +529,7 @@ def fetch_all_consumption_pages(initial_url):
     pages_fetched = 0
     seen_urls = set()
 
-    with requests.Session() as session:
+    with page_session() as session:
         while next_url and pages_fetched < max_pages:
             if next_url in seen_urls:
                 raise OctopusApiError("The API returned a repeated pagination URL.")
@@ -496,7 +558,7 @@ def fetch_all_consumption_pages(initial_url):
     return samples
 
 
-def build_historical_usage_costs(account_data, usage_samples, *, mpan=None):
+def build_historical_usage_costs(account_data, usage_samples, *, mpan=None, failures=None):
     period_start, period_end = get_usage_period(usage_samples)
     if not period_start or not period_end:
         return []
@@ -504,21 +566,22 @@ def build_historical_usage_costs(account_data, usage_samples, *, mpan=None):
     tariff_periods = build_tariff_periods(account_data, period_start, period_end, mpan=mpan)
     rates_by_tariff = {}
     standing_charges_by_tariff = {}
-    for tariff_code in {period["tariff_code"] for period in tariff_periods}:
+    for period in tariff_periods:
+        tariff_code = period["tariff_code"]
         product_code = extract_product_code(tariff_code)
-        rates_by_tariff[tariff_code] = fetch_historical_unit_rates(
-            product_code,
-            tariff_code,
-            period_start,
-            period_end,
-        )
-        standing_charges_by_tariff[tariff_code] = fetch_historical_tariff_records(
-            product_code,
-            tariff_code,
-            "standing-charges",
-            period_start,
-            period_end,
-        )
+        start, end = period["valid_from"], period["valid_to"]
+        try:
+            rates_by_tariff.setdefault(tariff_code, []).extend(
+                fetch_historical_unit_rates(product_code, tariff_code, start, end)
+            )
+            standing_charges_by_tariff.setdefault(tariff_code, []).extend(
+                fetch_historical_tariff_records(product_code, tariff_code, "standing-charges", start, end)
+            )
+        except (OctopusApiError, requests.RequestException):
+            if failures is not None:
+                failures.append((start, end))
+            # Other agreements can still be priced. Missing rates remain explicit gaps.
+            continue
 
     return build_daily_costs(usage_samples, tariff_periods, rates_by_tariff, standing_charges_by_tariff)
 
@@ -577,7 +640,7 @@ def fetch_all_tariff_pages(initial_url):
     pages_fetched = 0
     seen_urls = set()
 
-    with requests.Session() as session:
+    with page_session() as session:
         while next_url and pages_fetched < max_pages:
             if next_url in seen_urls:
                 raise OctopusApiError("The API returned a repeated pagination URL.")
@@ -619,3 +682,63 @@ def _has_active_agreement(meter_point, now):
             return True
 
     return False
+
+
+def refresh_history(account_data, cached, now, *, force, older, publish, current):
+    """Publish recent readings first. Checkpoint older GB days in bounded chunks."""
+    cached, batch = refresh_recent_usage_samples(account_data, cached, now)
+    if not batch.samples or not current():
+        raise OctopusApiError("No current readings.")
+    samples = samples_for_refresh(cached, batch.samples)
+    if not samples:
+        raise OctopusApiError("No valid readings.")
+    failures = []
+    costs = build_historical_usage_costs(account_data, samples, mpan=batch.mpan, failures=failures)
+    data = merge_usage_history(cached, samples, costs, now, meter_identity=batch.meter_identity)
+    retry_at = parse_octopus_datetime(data.get("archive_retry_at"))
+    partial = bool(failures)
+    if not data["cost_archive_backfilled"] and (not retry_at or now >= retry_at):
+        end = parse_octopus_datetime(data.get("archive_before"))
+        if end is None or end > now:
+            first = get_usage_refresh_start(None, now).astimezone(UK_TIMEZONE)
+            end = first.replace(hour=0, minute=0, second=0, microsecond=0)
+            if first != end:
+                # Reprice the entire oldest local day if recent retention split it.
+                end += timedelta(days=1)
+        cutoff = (now.astimezone(UK_TIMEZONE) - timedelta(days=USAGE_ARCHIVE_DAYS)).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+        data["archive_before"] = end.isoformat()
+        data["cost_archive_backfilled"] = end <= cutoff
+        publish(data)
+        while end > cutoff and current():
+            start = max(cutoff, end.astimezone(UK_TIMEZONE) - timedelta(days=366))
+            try:
+                failures = []
+                archive = fetch_daily_usage_archive(
+                    account_data, start.astimezone(UTC), end.astimezone(UTC),
+                    meter_identity=batch.meter_identity, failures=failures,
+                )
+            except (OctopusApiError, requests.RequestException):
+                data = {**data, "archive_retry_at": (now + timedelta(days=1)).isoformat()}
+                partial = True
+                break
+            data = {**data, "daily_usage_archive": merge_daily_usage_archive(data["daily_usage_archive"], archive, now),
+                    "archive_before": start.isoformat(), "archive_retry_at": None,
+                    "cost_archive_backfilled": start <= cutoff and not failures}
+            if failures:
+                data["archive_before"] = end.isoformat()
+                data["archive_retry_at"] = (now + timedelta(days=1)).isoformat()
+                partial = True
+                break
+            end = start
+            if end > cutoff:
+                publish(data)
+    if not current():
+        raise OctopusApiError("Account changed.")
+    try:
+        data = recheck_dual_register_costs(account_data, cached, data, batch.mpan, now)
+        data = repair_usage_history(account_data, data, now, force=force, older=older)
+    except (OctopusApiError, requests.RequestException):
+        partial = True
+    return data, partial

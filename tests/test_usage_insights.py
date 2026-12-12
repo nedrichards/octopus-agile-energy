@@ -132,11 +132,11 @@ class UsageInsightsTests(unittest.TestCase):
 
         self.assertIn("Data coverage: low.", result["summary"])
 
-    def test_trend_is_clamped(self):
+    def test_trend_preserves_large_changes(self):
         samples = self._daily_samples(14, lambda day: 1 if day < 7 else 1000)
 
         result = build_usage_insight_data(samples, "2026-04-15T00:00:00Z")
-        self.assertLessEqual(result["trend_pct"], 100.0)
+        self.assertAlmostEqual(result["trend_pct"], 99900.0)
 
     def test_trend_excludes_partial_latest_day(self):
         samples = self._daily_samples(14, lambda _day: 10)

@@ -240,7 +240,7 @@ class UsageHistoryTests(unittest.TestCase):
             {"interval_start": "2026-07-24T10:30:00Z", "consumption": 0.3},
             {"interval_start": "2026-07-24T11:00:00Z", "consumption": 0.4},
         ]
-        fresh_daily_costs = [{"date": "2026-07-24", "kwh": 3.0}]
+        fresh_daily_costs = [{"date": "2026-07-24", "kwh": 0.7, "sample_count": 2}]
 
         merged = merge_usage_history(cached_data, fresh_samples, fresh_daily_costs, self.now)
 
@@ -255,7 +255,7 @@ class UsageHistoryTests(unittest.TestCase):
         self.assertEqual(merged["cache_version"], USAGE_CACHE_VERSION)
         self.assertEqual(merged["price_band_version"], PRICE_BAND_VERSION)
 
-    def test_merge_preserves_cached_costs_when_rate_refresh_fails(self):
+    def test_merge_invalidates_costs_when_readings_change_and_rates_fail(self):
         cached_daily_costs = [{"date": "2026-07-24", "kwh": 2.0}]
         cached_data = {
             "samples": [{"interval_start": "2026-07-24T10:30:00Z", "consumption": 0.2}],
@@ -272,9 +272,9 @@ class UsageHistoryTests(unittest.TestCase):
             self.now,
         )
 
-        self.assertEqual(merged["daily_costs"], cached_daily_costs)
+        self.assertEqual(merged["daily_costs"], [])
 
-    def test_partial_refresh_keeps_complete_recent_cost_and_applies_zero_reading(self):
+    def test_zero_correction_invalidates_stale_recent_cost_but_preserves_stronger_archive(self):
         known = {"interval_start": "2026-07-24T10:30:00Z", "consumption": 0.2}
         corrected = {"interval_start": "2026-07-24T11:00:00Z", "consumption": 0.0}
         complete_day = {"date": "2026-07-24", "kwh": 2.0, "sample_count": 48,
@@ -292,7 +292,7 @@ class UsageHistoryTests(unittest.TestCase):
         )
 
         self.assertEqual(merged["samples"], [known, corrected])
-        self.assertEqual(merged["daily_costs"], [complete_day])
+        self.assertEqual(merged["daily_costs"], [])
         self.assertEqual(merged["daily_usage_archive"], cached["daily_usage_archive"])
 
     def test_complete_refresh_can_replace_previous_cost_with_a_zero_correction(self):

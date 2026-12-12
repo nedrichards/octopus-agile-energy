@@ -2,7 +2,7 @@ import calendar
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite
 
-from .uk_time import UK_TIMEZONE, is_complete_usage_day, latest_complete_local_day
+from .uk_time import UK_TIMEZONE, is_complete_usage_day, latest_complete_local_day, sample_start_utc
 
 USAGE_ARCHIVE_DAYS = 5 * 366
 SEASONAL_COMPARISON_DAYS = 28
@@ -13,8 +13,10 @@ def build_daily_usage_archive(samples: list[dict]) -> list[dict]:
     """Collapse distinct half-hourly consumption records into GB days."""
     by_start = {}
     for sample in samples:
+        start = sample_start_utc(sample)
+        if start is None:
+            continue
         try:
-            start = datetime.fromisoformat(sample.get("interval_start"))
             consumption = float(sample.get("consumption"))
         except (TypeError, ValueError):
             continue
@@ -55,18 +57,29 @@ def merge_daily_usage_archive(cached_archive, fresh_archive, now=None):
 
 def should_replace_daily_usage(previous, fresh):
     previous_count = previous.get("sample_count", 0)
-    if not is_complete_usage_day(fresh.get("date"), previous_count):
-        return True
 
     sample_count = fresh.get("sample_count", 0)
     if sample_count < previous_count:
         return False
     if sample_count == previous_count and "energy_cost_gbp" in previous:
+        if (previous.get("total_cost_gbp") is not None and fresh.get("total_cost_gbp") is None
+                and previous.get("missing_rate_count", 0) == 0):
+            return False
         return (
             "energy_cost_gbp" in fresh
             and fresh.get("missing_rate_count", 0) <= previous.get("missing_rate_count", 0)
         )
     return True
+
+
+def strongest_days(*groups):
+    by_date = {}
+    for group in groups:
+        for day in group:
+            key = day["date"]
+            if should_replace_daily_usage(by_date.get(key, {}), day):
+                by_date[key] = day
+    return by_date
 
 
 def build_seasonal_usage_insight(daily_archive, synced_at):
@@ -141,11 +154,17 @@ def _build_monthly_series(by_date):
         grouped.setdefault((day.year, day.month), []).append(value)
 
     monthly = []
-    for (year, month), values in grouped.items():
+    first = min(by_date)
+    last = max(by_date)
+    for ordinal in range(max(first.year * 12 + first.month - 1, last.year * 12 + last.month - 60),
+                         last.year * 12 + last.month):
+        year, month = divmod(ordinal, 12)
+        month += 1
+        values = grouped.get((year, month), [])
         expected_days = calendar.monthrange(year, month)[1]
         monthly.append({
             "month_start": date(year, month, 1).isoformat(),
-            "average_kwh": sum(values) / len(values),
+            "average_kwh": _average(values),
             "day_count": len(values),
             "expected_days": expected_days,
         })

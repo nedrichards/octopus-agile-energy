@@ -82,9 +82,9 @@ class CacheManager:
         Returns a tuple: (data, modification_time_as_timestamp).
         Returns (None, None) if not found or on error.
         """
-        self._ensure_initialized()
         filepath = self._get_cache_filepath(key)
         try:
+            self._ensure_initialized()
             with open(filepath, encoding='utf-8') as f:
                 file_stat = os.fstat(f.fileno())
                 signature = self._file_signature(file_stat)
@@ -106,18 +106,27 @@ class CacheManager:
             # An atomic writer may already have replaced the unreadable file.
             return None, None
 
-    def set(self, key: str, data: dict | list) -> None:
+    def set(self, key: str, data: dict | list, *, current=None) -> bool:
         """Stores data in the cache atomically, but only if it's not empty."""
         if not data:
             logger.warning("Refusing to cache an empty response")
-            return
+            return False
 
-        self._ensure_initialized()
         filepath = self._get_cache_filepath(key)
         file_descriptor = None
         temp_filepath = None
 
         try:
+            self._ensure_initialized()
+            cached = self._memory_cache.get(filepath)
+            if cached and cached[1] is not data and cached[1] == data:
+                with self._lock_cache_directory(), suppress(FileNotFoundError):
+                    if current and not current():
+                        return False
+                    if self._file_signature(os.stat(filepath)) == cached[0]:
+                        os.utime(filepath, follow_symlinks=False)
+                        self._memory_cache[filepath] = (self._file_signature(os.stat(filepath)), data)
+                        return True
             file_descriptor, temp_filepath = tempfile.mkstemp(
                 prefix=".cache-",
                 suffix=".tmp",
@@ -126,25 +135,39 @@ class CacheManager:
             )
             with os.fdopen(file_descriptor, 'w', encoding='utf-8') as f:
                 file_descriptor = None
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())  # Ensure data is flushed to disk
                 signature = self._file_signature(os.fstat(f.fileno()))
 
             # Atomically replace the old file with the new one
             with self._lock_cache_directory():
+                if current and not current():
+                    return False
                 os.replace(temp_filepath, filepath)
                 temp_filepath = None
-            self._memory_cache[filepath] = (signature, data)
-            logger.debug("Cache updated")
+                self._memory_cache[filepath] = (signature, data)
+            return True
         except (OSError, TypeError, ValueError) as exc:
             logger.error("Cache write failed: %s", type(exc).__name__)
+            return False
+        finally:
             if file_descriptor is not None:
                 with suppress(OSError):
                     os.close(file_descriptor)
             if temp_filepath and os.path.exists(temp_filepath):
                 with suppress(OSError):
                     os.remove(temp_filepath)
+
+    def discard(self, key, *, current=None):
+        self._ensure_initialized()
+        filepath = self._get_cache_filepath(key)
+        with self._lock_cache_directory():
+            if current and not current():
+                return
+            self._memory_cache.pop(filepath, None)
+            with suppress(FileNotFoundError):
+                os.remove(filepath)
 
     def cleanup(self) -> None:
         """Removes cache files older than the specified expiry days."""

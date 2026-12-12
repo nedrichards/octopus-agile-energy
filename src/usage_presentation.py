@@ -7,7 +7,7 @@ from .usage_insights import build_rolling_average
 def get_complete_daily_costs(daily_costs, synced_at):
     complete_daily_costs = []
     for day in daily_costs:
-        if day.get("missing_rate_count", 0) != 0 or not is_complete_usage_day(
+        if day.get("energy_cost_gbp") is None or day.get("missing_rate_count", 0) != 0 or not is_complete_usage_day(
             day.get("date"),
             day.get("sample_count", 0),
             synced_at,
@@ -26,9 +26,9 @@ def get_series_trend_pct(values):
     previous = values[-14:-7]
     recent_avg = sum(recent) / len(recent)
     previous_avg = sum(previous) / len(previous)
-    if previous_avg == 0:
-        return 0.0
-    return max(-100.0, min(100.0, ((recent_avg - previous_avg) / previous_avg) * 100.0))
+    if previous_avg <= 0:
+        return None
+    return ((recent_avg - previous_avg) / previous_avg) * 100.0
 
 
 def add_usage_cost_insights(insight, synced_at, daily_costs, avg_unit_price, standing_charge_gbp):
@@ -55,7 +55,14 @@ def add_usage_cost_insights(insight, synced_at, daily_costs, avg_unit_price, sta
                 insight["monthly_cost_text"] = format_gbp(avg_daily_cost * 30.0, decimals=0)
             return insight
 
+    if avg_unit_price is None or insight["avg_text"] == "—":
+        insight.update(daily_cost_text="—", daily_total_cost_text="—", cost_trend_text="—", monthly_cost_text="—")
+        return insight
     avg_daily_energy_cost = avg_daily * avg_unit_price
+    if standing_charge_gbp is None:
+        insight.update(daily_cost_text=f"{format_gbp(avg_daily_energy_cost)}/day", daily_total_cost_text="—",
+                       cost_trend_text="—", monthly_cost_text="—")
+        return insight
     avg_daily_total_cost = avg_daily_energy_cost + standing_charge_gbp
     monthly_cost = avg_daily_total_cost * 30.0
     insight["daily_cost_text"] = "—" if insight["avg_text"] == "—" else f"{format_gbp(avg_daily_energy_cost)}/day"
@@ -74,7 +81,7 @@ def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mod
             "5-years": 60,
         }.get(period_mode, 12)
         months = seasonal.get("chart_months", [])[-month_limit:]
-        points = [float(month.get("average_kwh", 0.0)) for month in months]
+        points = [month["average_kwh"] for month in months]
         dates = [month.get("month_start") for month in months]
         daily_data = [
             {
@@ -111,7 +118,7 @@ def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mod
                 "total_cost_gbp": day.get("total_cost_gbp"),
                 "standing_charge_gbp": day.get("standing_charge_gbp"),
                 "missing_rate_count": day.get("missing_rate_count"),
-                "sample_count": day.get("sample_count"),
+                "sample_count": insight.get("chart_counts", {}).get(date, day.get("sample_count")),
                 "last_checked": day.get("last_checked"),
             })
         return (
@@ -133,6 +140,9 @@ def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mod
             or day.get(graph_mode) is None
             or not is_complete_usage_day(date, day.get("sample_count", 0))
         ):
+            points.append(None)
+            dates.append(date)
+            daily_data.append(day or {"date": date})
             continue
         points.append(float(day[graph_mode]))
         dates.append(date)

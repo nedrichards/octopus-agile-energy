@@ -1,4 +1,5 @@
 import calendar
+from collections import deque
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite
 
@@ -13,8 +14,9 @@ from .uk_time import (
     expected_half_hours_for_local_day,
     is_complete_usage_day,
     latest_complete_local_day,
+    sample_start_utc,
 )
-from .usage_seasonality import build_seasonal_usage_insight
+from .usage_seasonality import build_seasonal_usage_insight, strongest_days
 
 RECENT_SUMMARY_DAYS = 30
 
@@ -56,38 +58,35 @@ def _build_usage_insight_data(parsed_samples, synced_at):
     recent_complete_values = complete_values[-RECENT_SUMMARY_DAYS:]
     avg_daily = sum(recent_complete_values) / len(recent_complete_values)
     trend_pct = _get_seven_day_trend_pct(complete_values)
-    if trend_pct is not None:
-        trend_pct = max(-100.0, min(100.0, trend_pct))
 
     data_coverage = "high" if len(values) >= 60 else "medium" if len(values) >= 21 else "low"
-    latest_complete = latest_complete_local_day(synced_at)
-    based_on = f" Based on complete data through {latest_complete.isoformat()}." if latest_complete else ""
+    based_on = f" Latest complete day: {complete_days[-1][0]}."
     coverage_note = " Data coverage: low." if data_coverage == "low" else ""
     if trend_pct is None:
-        summary = f"Seven-day trend needs 14 complete days of data.{based_on}{coverage_note}"
+        reason = ("Seven-day trend needs 14 complete days of data." if len(complete_days) < 14
+                  else "No percentage change from a zero baseline.")
+        summary = f"{reason}{based_on}{coverage_note}"
     else:
         summary = (
-            f"Consumption is {'rising' if trend_pct > 1 else 'falling' if trend_pct < -1 else 'steady'} over the last week."
+            f"Consumption is {'rising' if trend_pct > 1 else 'falling' if trend_pct < -1 else 'steady'} over the latest seven complete days."
             f"{based_on}{coverage_note}"
         )
 
-    complete_rolling = build_rolling_average(complete_values)
-    rolling_by_day = {
-        day: value
-        for (day, _daily_value), value in zip(complete_days, complete_rolling, strict=True)
-    }
+    last = date.fromisoformat(day_keys[-1])
+    span = min(RECENT_SUMMARY_DAYS, (last - date.fromisoformat(day_keys[0])).days + 1)
+    dates = [(last - timedelta(days=i)).isoformat() for i in reversed(range(span))]
+    complete = dict(complete_days)
+    rolling = build_rolling_average([complete.get(day) for day in dates])
 
     return {
         "summary": summary,
         "avg_text": f"{avg_daily:.2f} kWh/day",
         "trend_text": "—" if trend_pct is None else f"{trend_pct:+.1f}%",
         "monthly_text": f"{(avg_daily * 30.0):.0f} kWh",
-        "chart_points": values[-RECENT_SUMMARY_DAYS:],
-        "chart_dates": day_keys[-RECENT_SUMMARY_DAYS:],
-        "chart_rolling_average": [
-            rolling_by_day.get(day)
-            for day in day_keys[-RECENT_SUMMARY_DAYS:]
-        ],
+        "chart_points": [daily_totals.get(day) for day in dates],
+        "chart_counts": daily_sample_counts,
+        "chart_dates": dates,
+        "chart_rolling_average": rolling,
         "trend_pct": trend_pct or 0.0,
     }
 
@@ -112,7 +111,7 @@ def build_rolling_average(values: list[float], window_size: int = 7) -> list[flo
     rolling = []
     for index in range(len(values)):
         window = values[max(0, index - window_size + 1):index + 1]
-        rolling.append(sum(window) / len(window))
+        rolling.append(None if None in window else sum(window) / len(window))
     return rolling
 
 
@@ -125,12 +124,18 @@ def build_usage_dashboard_data(samples, synced_at, daily_costs=None, daily_archi
     """Build all Usage workspace presentation data from one normalized sample pass."""
     parsed_samples = _parse_samples(samples)
     insight = _build_usage_insight_data(parsed_samples, synced_at)
-    insight.update(_build_usage_pattern_insights(parsed_samples, daily_costs))
-    trailing_rate = build_trailing_paid_rate(daily_costs or [], synced_at)
+    matched = sorted(
+        (day for day in (daily_costs or []) if is_complete_usage_day(
+            day.get("date"), day.get("sample_count", 0), synced_at)),
+        key=lambda day: day["date"],
+    )
+    insight.update(_build_usage_pattern_insights(parsed_samples, matched[-RECENT_SUMMARY_DAYS:]))
+    best_days = list(strongest_days(daily_archive or [], daily_costs or []).values())
+    trailing_rate = build_trailing_paid_rate(best_days, synced_at)
     insight["average_unit_text"] = trailing_rate["text"]
     insight["average_unit_detail"] = trailing_rate["detail"]
     insight["seasonal"] = build_seasonal_usage_insight(daily_archive or [], synced_at)
-    insight["paid_rate_history"] = build_paid_rate_history([*(daily_archive or []), *(daily_costs or [])], synced_at)
+    insight["paid_rate_history"] = build_paid_rate_history(best_days, synced_at)
     insight["paid_rate_presentation"] = build_paid_rate_presentation(insight["paid_rate_history"])
     return insight
 
@@ -140,6 +145,7 @@ def build_paid_rate_presentation(history):
     options, span = paid_rate_period_options(history)
     available, _ = select_paid_rate_period(history, None)
     periods = {}
+    labels = {}
     for months, _label in options:
         points, coverage = select_paid_rate_period(available or history, months)
         values = [value for _day, value in points if value is not None]
@@ -150,7 +156,9 @@ def build_paid_rate_presentation(history):
         segments, segment = [], []
         descriptions = []
         for index, (day, value) in enumerate(points):
-            text = f"30 days to {date.fromisoformat(day):%d %b %Y}"
+            if day not in labels:
+                labels[day] = f"30 days to {date.fromisoformat(day):%d %b %Y}"
+            text = labels[day]
             if value is None:
                 text += " · Incomplete coverage"
                 if segment:
@@ -185,7 +193,7 @@ def paid_rate_period_options(history):
     span = f"{days} day{'s' if days != 1 else ''}" if months < 6 else f"{months} months"
     options = []
     seen = set()
-    for duration, label in ((6, "6 months"), (12, "12 months"), (24, "24 months"), (60, "5 years")):
+    for duration, label in ((6, "6 months"), (12, "12 months"), (24, "24 months")):
         year, month = divmod(last.year * 12 + last.month - 1 - duration, 12)
         cutoff = date(year, month + 1, min(last.day, calendar.monthrange(year, month + 1)[1]))
         starts = [day for day, _ in valid if day > cutoff.isoformat()]
@@ -228,24 +236,35 @@ def build_paid_rate_history(daily_costs, synced_at):
     end = latest_complete_local_day(synced_at)
     if end is None:
         return []
-    by_date = {day.get("date"): day for day in daily_costs}
+    by_date = strongest_days(daily_costs)
     points = []
-    window = []
-    for offset in range(5 * 366 + 29, -1, -1):
-        day = end - timedelta(days=offset)
-        record = by_date.get(day.isoformat(), {})
-        valid = (is_complete_usage_day(day.isoformat(), record.get("sample_count", 0), synced_at)
+    if not by_date:
+        return points
+    window = deque()
+    kwh = cost = 0.0
+    missing = positive = 0
+    span = min(5 * 366 + 29, (end - date.fromisoformat(min(by_date))).days)
+    for offset in range(span, -1, -1):
+        key = (end - timedelta(days=offset)).isoformat()
+        record = by_date.get(key, {})
+        valid = (is_complete_usage_day(key, record.get("sample_count", 0))
                  and record.get("missing_rate_count", 0) == 0
-                 and "energy_cost_gbp" in record and "matched_kwh" in record)
-        window.append(record if valid else None)
-        window = window[-30:]
-        rate = None
-        if len(window) == 30 and all(item is not None for item in window):
-            kwh = sum(float(item["matched_kwh"]) for item in window)
-            if kwh > 0:
-                rate = 100 * sum(float(item["energy_cost_gbp"]) for item in window) / kwh
+                 and record.get("energy_cost_gbp") is not None and record.get("matched_kwh") is not None)
+        usage, amount = (float(record["matched_kwh"]), float(record["energy_cost_gbp"])) if valid else (0, 0)
+        window.append((usage, amount, valid))
+        kwh += usage
+        cost += amount
+        positive += usage > 0
+        missing += not valid
+        if len(window) > 30:
+            old_usage, old_amount, old_valid = window.popleft()
+            kwh -= old_usage
+            cost -= old_amount
+            positive -= old_usage > 0
+            missing -= not old_valid
         if offset <= 5 * 366:
-            points.append((day.isoformat(), rate))
+            rate = 100 * cost / kwh if len(window) == 30 and not missing and positive and kwh > 0 else None
+            points.append((key, rate))
     return points
 
 
@@ -423,9 +442,9 @@ def _parse_samples(samples: list[dict]):
         if interval_start is None or consumption is None:
             continue
         try:
-            start = datetime.fromisoformat(interval_start)
-            if start.tzinfo is None:
-                start = start.replace(tzinfo=UTC)
+            start = sample_start_utc(sample)
+            if not start:
+                continue
             consumption = float(consumption)
             if not isfinite(consumption):
                 continue
@@ -498,7 +517,7 @@ def _get_seven_day_trend_pct(complete_values):
     previous_7 = complete_values[-14:-7]
     recent_avg = sum(recent_7) / len(recent_7)
     previous_avg = sum(previous_7) / len(previous_7)
-    if previous_avg == 0:
-        return 0.0
+    if previous_avg <= 0:
+        return None
 
     return ((recent_avg - previous_avg) / previous_avg) * 100.0
