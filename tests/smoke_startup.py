@@ -51,7 +51,7 @@ def smoke(resource_path):
             patch("src.ui.main_window.get_api_key", return_value="synthetic"), \
             patch.object(MainWindow, "_refresh_standing_charge_background"):
 
-        for width in (390, 1024):
+        for width in (390, 1024, 1503):
             settings.set_int("window-width", width)
             window = MainWindow(application=application, initial_main_view="usage")
             try:
@@ -65,6 +65,9 @@ def smoke(resource_path):
                 window._apply_processed_prices(prices, window._fetch_generation, start)
                 with patch.object(window, "_get_usage_cache", return_value=(data, 1)):
                     window._load_usage_dashboard_background(window._usage_analysis_generation, "synthetic", "", prices, None)
+                if width > 1024:
+                    # Broadway defaults to a 1024px display.
+                    window.set_size_request(width, -1)
                 window.present()
                 for view in ("prices", "plan", "usage"):
                     window.show_main_view(view)
@@ -101,6 +104,18 @@ def smoke(resource_path):
                     elif view == "usage":
                         assert window.usage_state_stack.get_visible_child_name() == "content"
                         assert None in window.usage_chart_points
+                        if width == 1503:
+                            # GTK clamps invalid natural heights before returning
+                            # them. Fail on its diagnostic during measurement.
+                            flags = GLib.LogLevelFlags
+                            previous = GLib.log_set_always_fatal(flags.LEVEL_WARNING | flags.LEVEL_CRITICAL | flags.LEVEL_ERROR)
+                            try:
+                                row = window.wide_usage_box
+                                row.queue_resize()
+                                minimum, natural, *_ = row.measure(Gtk.Orientation.VERTICAL, 1439)
+                                assert 0 < minimum <= natural
+                            finally:
+                                GLib.log_set_always_fatal(previous)
                         window.usage_period_box.set_selected(1)
                         window.usage_period_box.set_selected(0)
                     else:

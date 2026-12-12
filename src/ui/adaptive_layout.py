@@ -13,7 +13,6 @@ USAGE_DETAILS_WIDE_WIDTH_THRESHOLD = 1000
 USAGE_DETAILS_NARROW_MAX_WIDTH = 600
 USAGE_DETAILS_MAX_WIDTH = 920
 USAGE_DETAILS_COLUMN_SPACING = 20
-USAGE_CHART_WIDE_CHROME_HEIGHT = 146
 DEFAULT_CHART_SLOTS = 48
 MAX_CHART_SLOTS = 96
 COMPACT_CHART_SLOT_WIDTH = 18
@@ -63,11 +62,6 @@ def get_usage_chart_width(width, content_margin):
     return max(360, (available_width - USAGE_COLUMN_SPACING) // 2)
 
 
-def get_usage_top_row_height(chart_width):
-    """Reserve the Usage chart controls and selected-day detail on wide screens."""
-    return get_chart_height(chart_width) + USAGE_CHART_WIDE_CHROME_HEIGHT
-
-
 def get_content_margin(width):
     if width >= 1200:
         return 32
@@ -102,19 +96,17 @@ def get_chart_content_width(width, slot_count):
     else:
         slot_width = REGULAR_CHART_SLOT_WIDTH
 
-    viewport_width = max(width - 16, 240) if width > 0 else 240
     content_width = slot_count * slot_width + 64
-    return max(viewport_width, content_width)
+    return max(240, content_width)
 
 
-def get_usage_chart_content_width(width, slot_count):
-    """Fit normal Usage ranges while retaining scrolling at extreme widths."""
+def get_usage_chart_content_width(slot_count):
+    """Request only the bar minimum. GTK expands the plot to fill the viewport."""
     if slot_count <= 0:
         slot_count = DEFAULT_CHART_SLOTS
 
-    viewport_width = max(width - 16, 240) if width > 0 else 240
     content_width = slot_count * USAGE_MIN_SLOT_WIDTH + 64
-    return max(viewport_width, content_width)
+    return max(240, content_width)
 
 
 def get_time_label_interval(width, slot_count):

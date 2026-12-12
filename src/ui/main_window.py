@@ -73,7 +73,6 @@ from .adaptive_layout import (
     get_usage_chart_content_width,
     get_usage_chart_width,
     get_usage_details_max_width,
-    get_usage_top_row_height,
     is_compact_width,
     is_plan_wide_layout,
     is_usage_details_wide_layout,
@@ -903,7 +902,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.usage_chart_area = Gtk.Overlay.new()
         self.usage_chart_area.set_hexpand(True)
-        self.usage_chart_area.set_vexpand(False)
+        self.usage_chart_area.set_vexpand(True)
         self.usage_chart_area.set_focusable(True)
         self.usage_chart_area.set_focus_on_click(True)
         self.usage_chart_area.set_accessible_role(Gtk.AccessibleRole.SLIDER)
@@ -1177,18 +1176,13 @@ class MainWindow(Adw.ApplicationWindow):
         narrow_usage_layout = Adw.Layout.new(narrow_usage_box)
         narrow_usage_layout.set_name("narrow")
 
-        wide_usage_box = Gtk.Box.new(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=USAGE_COLUMN_SPACING,
-        )
-        self.wide_usage_box = wide_usage_box
+        wide_usage_box = Gtk.Grid.new()
+        wide_usage_box.set_column_spacing(USAGE_COLUMN_SPACING)
+        wide_usage_box.set_column_homogeneous(True)
         wide_usage_box.set_valign(Gtk.Align.START)
-        wide_usage_chart_slot = Adw.LayoutSlot.new("usage-chart")
-        wide_usage_chart_slot.set_hexpand(True)
-        wide_usage_box.append(wide_usage_chart_slot)
-        wide_usage_overview_slot = Adw.LayoutSlot.new("usage-overview")
-        wide_usage_overview_slot.set_hexpand(True)
-        wide_usage_box.append(wide_usage_overview_slot)
+        wide_usage_box.attach(Adw.LayoutSlot.new("usage-chart"), 0, 0, 1, 1)
+        wide_usage_box.attach(Adw.LayoutSlot.new("usage-overview"), 1, 0, 1, 1)
+        self.wide_usage_box = wide_usage_box
         wide_usage_layout = Adw.Layout.new(wide_usage_box)
         wide_usage_layout.set_name("wide")
 
@@ -1681,7 +1675,7 @@ class MainWindow(Adw.ApplicationWindow):
             is_compact_width(plan_chart_width),
             get_chart_content_width(plan_chart_width, chart_slot_count),
             get_chart_height(plan_chart_width),
-            get_usage_chart_content_width(usage_chart_width, usage_slot_count),
+            get_usage_chart_content_width(usage_slot_count),
             get_chart_height(usage_chart_width),
         )
         if layout_signature == self._adaptive_layout_signature:
@@ -1743,17 +1737,6 @@ class MainWindow(Adw.ApplicationWindow):
             "wide" if usage_details_wide else "narrow"
         )
         self.usage_clamp.set_maximum_size(get_usage_details_max_width(width))
-        usage_top_row_height = (
-            get_usage_top_row_height(usage_chart_width)
-            if usage_wide and not usage_chart_compact
-            else -1
-        )
-        self.wide_usage_box.set_size_request(-1, usage_top_row_height)
-        self.usage_chart_box.set_size_request(-1, usage_top_row_height)
-        self.usage_overview_pane.set_size_request(
-            -1,
-            usage_top_row_height,
-        )
         self.usage_overview_pane.set_hexpand(usage_wide)
         self.usage_overview_pane.set_valign(
             Gtk.Align.FILL if usage_wide else Gtk.Align.START
@@ -3274,7 +3257,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _set_usage_chart_layout(self, width):
         compact = is_compact_width(width)
         slot_count = len(self.usage_chart_points) if self.usage_chart_points else DEFAULT_CHART_SLOTS
-        content_width = get_usage_chart_content_width(width, slot_count)
+        content_width = get_usage_chart_content_width(slot_count)
         content_height = get_chart_height(width)
         layout_signature = (compact, slot_count, content_width, content_height)
         if layout_signature == self._usage_chart_layout_signature:
@@ -3960,7 +3943,7 @@ class MainWindow(Adw.ApplicationWindow):
             cr.set_font_size(9 if is_compact_width(width) else 10)
             extents = cr.text_extents(month_label)
             cr.set_source_rgba(fg_color.red, fg_color.green, fg_color.blue, 0.44)
-            cr.move_to(boundary_x + 5, margin_top + extents.height + 2)
+            cr.move_to(min(boundary_x + 5, margin_left + chart_width - extents.width), margin_top - 4)
             cr.show_text(month_label)
             previous_month = day_date.month
 

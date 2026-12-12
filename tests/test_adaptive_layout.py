@@ -16,7 +16,6 @@ from ui.adaptive_layout import (
     get_usage_chart_content_width,
     get_usage_chart_width,
     get_usage_details_max_width,
-    get_usage_top_row_height,
     is_compact_width,
     is_plan_wide_layout,
     is_usage_details_wide_layout,
@@ -90,18 +89,10 @@ class AdaptiveLayoutTests(unittest.TestCase):
         self.assertEqual(get_usage_details_max_width(999), 600)
         self.assertEqual(get_usage_details_max_width(1000), 952)
 
-    def test_usage_chart_keeps_normal_ranges_at_a_stable_viewport_width(self):
-        self.assertEqual(get_usage_chart_content_width(396, 30), 380)
-        self.assertEqual(get_usage_chart_content_width(396, 12), 380)
-        self.assertEqual(get_usage_chart_content_width(522, 30), 506)
-        self.assertEqual(get_usage_chart_content_width(522, 12), 506)
-
-    def test_usage_wide_top_row_reserves_chart_controls_and_detail(self):
-        self.assertEqual(get_usage_top_row_height(705), 366)
-        self.assertEqual(get_usage_top_row_height(1100), 406)
-
-    def test_usage_chart_only_scrolls_at_extreme_widths(self):
-        self.assertEqual(get_usage_chart_content_width(240, 30), 304)
+    def test_content_width_reserves_only_the_plot_minimum(self):
+        self.assertEqual(get_usage_chart_content_width(30), 304)
+        self.assertEqual(get_usage_chart_content_width(12), 240)
+        self.assertEqual(get_chart_content_width(1280, 12), 256)
 
 
 if __name__ == '__main__':
