@@ -169,10 +169,38 @@ class ViewWorkTests(unittest.TestCase):
         self.assertEqual(len(result["periods"][None]["segments"]), 2)
 
     def test_off_thread_cost_presentation_preserves_negative_rates(self):
-        insight = {"avg_text": "8 kWh", "monthly_text": "240 kWh"}
-        result = add_usage_cost_insights(insight, None, [], -0.1, 0.5)
+        insight = {"avg_daily_kwh": 8}
+        result = add_usage_cost_insights(insight, [], -0.1, 0.5)
         self.assertEqual(result["daily_cost_text"], "-£0.80/day")
         self.assertEqual(result["daily_total_cost_text"], "-£0.30/day")
+
+    def test_forecast_estimate_uses_unrounded_daily_consumption(self):
+        result = add_usage_cost_insights({"avg_daily_kwh": 8.0049}, [], 0.75, 0.013)
+        self.assertEqual(result["daily_total_cost_text"], "£6.02/day")
+
+    def test_cost_chart_requires_complete_readings_by_the_sync_time(self):
+        insight = {"chart_dates": ["2026-03-29"]}
+        days = [{"date": "2026-03-29", "sample_count": 46, "energy_cost_gbp": -0.5}]
+        points, *_ = get_usage_chart_series(
+            insight, days, graph_mode="energy_cost_gbp", synced_at="2026-03-29T10:00:00Z",
+        )
+        self.assertEqual(points, [None])
+
+    def test_cost_modes_match_actual_plot_data_and_zero_is_valid(self):
+        series = {
+            ("recent", "energy_cost_gbp"): ([0.0],),
+            ("recent", "total_cost_gbp"): ([None],),
+        }
+        window = SimpleNamespace(
+            _usage_dashboard_insight={"chart_series": series}, usage_period_mode="recent",
+            usage_graph_mode="total_cost_gbp", usage_energy_cost_button=Mock(),
+            usage_total_cost_button=Mock(), usage_kwh_button=Mock(),
+        )
+        MainWindow._update_usage_cost_controls(window)
+        window.usage_energy_cost_button.set_sensitive.assert_called_once_with(True)
+        window.usage_total_cost_button.set_sensitive.assert_called_once_with(False)
+        window.usage_kwh_button.set_active.assert_called_once_with(True)
+        self.assertEqual(window.usage_graph_mode, "kwh")
 
     def test_prepared_series_retains_uk_dst_completeness(self):
         insight = {"chart_dates": ["2026-03-29", "2026-10-25"], "chart_points": [1, 2]}

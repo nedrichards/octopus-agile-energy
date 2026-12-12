@@ -90,6 +90,19 @@ class UsageRefreshRecoveryTests(unittest.TestCase):
             self.assertFalse(window.usage_refresh_in_progress)
             self.assertFalse(window._refresh_button_waiting_for_usage)
             self.assertEqual(window._usage_dashboard_insight, {"cached": True})
+            self.assertEqual(window._update_usage_insights.call_count, int(failed))
+
+    def test_fresh_cache_recovers_empty_view_but_leaves_an_active_analysis_alone(self):
+        for analysing in (False, True):
+            window = SimpleNamespace(
+                _closed=False, _usage_epoch=1, _pending_usage=None, usage_refresh_in_progress=True,
+                _usage_synced_at=None, _usage_dashboard_insight=None, _usage_analysis_in_progress=analysing,
+                _refresh_button_waiting_for_usage=False, _set_usage_updated_label=Mock(),
+                main_view_stack=Mock(), _update_usage_insights=Mock(),
+            )
+            window.main_view_stack.get_visible_child_name.return_value = "usage"
+            MainWindow._finish_usage_history_background_refresh(window, False)
+            self.assertEqual(window._update_usage_insights.call_count, int(not analysing))
 
     def test_visible_usage_checks_again_on_the_half_hour(self):
         from datetime import UTC, datetime
@@ -119,12 +132,13 @@ class PaidRateSelectionRetentionTests(unittest.TestCase):
                 _changing_periods=False, period=Mock(), period_options=[(None, "All")],
                 points=[("a", 1), ("b", 2), ("c", 3)], selected=1,
                 _presentation={"periods": {None: {"points": points, "coverage": ""}}},
-                coverage=Mock(), coverage_box=Mock(), area=Mock(),
+                coverage=Mock(), coverage_box=Mock(), plot=Mock(),
                 _invalidate_static=Mock(), _describe=Mock(),
             )
             chart.period.get_selected.return_value = 0
             PaidRateChart._update(chart)
             self.assertEqual(chart.selected, expected)
+            chart.plot.set_visible.assert_called_once_with(len(points) > 1)
 
 
 class AutoDetectResultTests(unittest.TestCase):

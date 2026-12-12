@@ -26,6 +26,16 @@ class UsageInsightsTests(unittest.TestCase):
         self.assertEqual(len(result["chart_rolling_average"]), len(result["chart_points"]))
         self.assertNotIn("Data coverage:", result["summary"])
 
+    def test_first_days_can_be_inspected_before_weekly_metrics_are_ready(self):
+        samples = self._daily_samples(2, lambda _day: 12)
+        samples.pop()
+        result = build_usage_insight_data(samples, "2026-03-03T00:00:00Z")
+        self.assertEqual(result["chart_dates"], ["2026-03-01", "2026-03-02"])
+        self.assertEqual(result["chart_points"], [12, 11.75])
+        self.assertIsNone(result["chart_rolling_average"][-1])
+        self.assertIsNone(result["avg_daily_kwh"])
+        self.assertEqual(result["avg_text"], "—")
+
     def test_builds_trailing_rolling_average(self):
         result = build_rolling_average([1, 2, 3, 4], window_size=3)
 

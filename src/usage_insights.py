@@ -44,16 +44,25 @@ def _build_usage_insight_data(parsed_samples, synced_at):
         daily_totals[day_key] = daily_totals.get(day_key, 0.0) + sample["consumption"]
         daily_sample_counts[day_key] = daily_sample_counts.get(day_key, 0) + 1
 
-    if len(daily_totals) < 7:
-        return _empty("Not enough usage data yet (need at least seven days).")
-
     sorted_days = sorted(daily_totals.items(), key=lambda x: x[0])
     day_keys = [day for day, _ in sorted_days]
     values = [value for _day, value in sorted_days]
     complete_days = _get_complete_days(sorted_days, daily_sample_counts, synced_at)
     complete_values = [value for _day, value in complete_days]
+    last = date.fromisoformat(day_keys[-1])
+    span = min(RECENT_SUMMARY_DAYS, (last - date.fromisoformat(day_keys[0])).days + 1)
+    dates = [(last - timedelta(days=i)).isoformat() for i in reversed(range(span))]
+    complete = dict(complete_days)
+    rolling = build_rolling_average([complete.get(day) for day in dates])
+
+    chart = {
+        "chart_points": [daily_totals.get(day) for day in dates],
+        "chart_counts": daily_sample_counts,
+        "chart_dates": dates,
+        "chart_rolling_average": rolling,
+    }
     if len(complete_values) < 7:
-        return _empty("Not enough complete usage data yet (need at least seven days).")
+        return {**_empty("Daily averages need at least seven complete days."), **chart}
 
     recent_complete_values = complete_values[-RECENT_SUMMARY_DAYS:]
     avg_daily = sum(recent_complete_values) / len(recent_complete_values)
@@ -72,12 +81,6 @@ def _build_usage_insight_data(parsed_samples, synced_at):
             f"{based_on}{coverage_note}"
         )
 
-    last = date.fromisoformat(day_keys[-1])
-    span = min(RECENT_SUMMARY_DAYS, (last - date.fromisoformat(day_keys[0])).days + 1)
-    dates = [(last - timedelta(days=i)).isoformat() for i in reversed(range(span))]
-    complete = dict(complete_days)
-    rolling = build_rolling_average([complete.get(day) for day in dates])
-
     return {
         "summary": summary,
         "recent_complete_days": len(recent_complete_values),
@@ -85,10 +88,8 @@ def _build_usage_insight_data(parsed_samples, synced_at):
         "avg_text": f"{avg_daily:.2f} kWh/day",
         "trend_text": "—" if trend_pct is None else f"{trend_pct:+.1f}%",
         "monthly_text": f"{(avg_daily * 30.0):.0f} kWh",
-        "chart_points": [daily_totals.get(day) for day in dates],
-        "chart_counts": daily_sample_counts,
-        "chart_dates": dates,
-        "chart_rolling_average": rolling,
+        "avg_daily_kwh": avg_daily,
+        **chart,
         "trend_pct": trend_pct or 0.0,
     }
 
@@ -97,6 +98,7 @@ def _empty(summary: str):
     return {
         "summary": summary,
         "avg_text": "—",
+        "avg_daily_kwh": None,
         "trend_text": "—",
         "monthly_text": "—",
         "chart_points": [],

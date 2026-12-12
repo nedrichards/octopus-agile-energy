@@ -1607,7 +1607,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._suppress_main_view_save = False
 
     def on_usage_graph_mode_toggled(self, button, mode):
-        if not button.get_active():
+        if not button.get_active() or mode == self.usage_graph_mode:
             return
 
         self.usage_graph_mode = mode
@@ -1622,16 +1622,7 @@ class MainWindow(Adw.ApplicationWindow):
     def on_usage_period_changed(self, dropdown, _pspec):
         mode = ("recent", "12-months", "24-months", "5-years")[dropdown.get_selected()]
         self.usage_period_mode = mode
-        seasonal = mode != "recent"
-        self.usage_energy_cost_button.set_sensitive(
-            not seasonal and bool(self._usage_dashboard_insight and self._usage_dashboard_insight["has_complete_costs"])
-        )
-        self.usage_total_cost_button.set_sensitive(
-            not seasonal and bool(self._usage_dashboard_insight and self._usage_dashboard_insight["has_complete_costs"])
-        )
-        if seasonal and self.usage_graph_mode != "kwh":
-            self.usage_graph_mode = "kwh"
-            self.usage_kwh_button.set_active(True)
+        self._update_usage_cost_controls()
         if self._usage_dashboard_insight is not None:
             self._update_usage_overview(self._usage_dashboard_insight)
             self._update_usage_chart_series(
@@ -2501,17 +2492,15 @@ class MainWindow(Adw.ApplicationWindow):
                                 cached_data.get("samples", []), synced_at, daily_costs,
                                 cached_data.get("daily_usage_archive", []),
                             )
-                            insight["complete_cost_count"] = len(complete)
-                            insight["has_complete_costs"] = bool(complete)
                             insight["chart_series"] = {
-                                (period, mode): get_usage_chart_series(insight, daily_costs, period, mode)
+                                (period, mode): get_usage_chart_series(insight, daily_costs, period, mode, synced_at=synced_at)
                                 for period, modes in (("recent", ("kwh", "energy_cost_gbp", "total_cost_gbp")),
                                                       ("12-months", ("kwh",)), ("24-months", ("kwh",)),
                                                       ("5-years", ("kwh",)))
                                 for mode in modes
                             }
                         insight = add_usage_cost_insights(
-                            insight, synced_at, daily_costs, avg_price,
+                            insight, complete, avg_price,
                             float(standing["value_inc_vat"]) / 100 if standing else None,
                         )
                         result = {"state": "ready", "signature": signature, "insight": insight, "reuse": reuse,
@@ -2584,8 +2573,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._usage_dashboard_insight = insight
         self._usage_daily_costs = daily_costs
-        self._set_usage_cost_graph_controls_enabled(insight["has_complete_costs"])
-        self._update_spend_accuracy_ui(daily_costs, synced_at, insight["complete_cost_count"])
+        self._update_usage_cost_controls()
+        self._update_spend_accuracy_ui(len(daily_costs), insight["complete_cost_count"], insight["complete_total_count"])
         self.baseline_load_label.set_text(insight["baseline_text"])
         self.baseline_load_row.set_subtitle(insight["baseline_detail"])
         self.peak_usage_label.set_text(insight["peak_text"])
@@ -2973,7 +2962,10 @@ class MainWindow(Adw.ApplicationWindow):
                 dialog._set_usage_status(message or "Usage history refreshed.")
         elif message and (not failed or self.main_view_stack.get_visible_child_name() == "usage"):
             self.toast_overlay.add_toast(Adw.Toast.new(message))
-        if self.main_view_stack.get_visible_child_name() == "usage":
+        # A fresh-cache check made no changes. Let any existing analysis
+        # finish instead of cancelling it and reading the same data again.
+        if (self.main_view_stack.get_visible_child_name() == "usage"
+                and (updated or failed or (self._usage_dashboard_insight is None and not self._usage_analysis_in_progress))):
             self._update_usage_insights()
         return False
 
@@ -3009,33 +3001,35 @@ class MainWindow(Adw.ApplicationWindow):
             detail_label.set_text("Waiting for complete usage history")
         self._update_usage_selected_day_detail()
         self._set_usage_updated_label(None)
-        self._set_usage_cost_graph_controls_enabled(False)
+        self._update_usage_cost_controls()
         self._set_usage_chart_layout(self._current_usage_chart_width())
         self._reveal_usage_selection(self.usage_chart_scroller.get_hadjustment())
         self._queue_usage_chart_static_draw()
 
-    def _set_usage_cost_graph_controls_enabled(self, enabled):
-        enabled = enabled and self.usage_period_mode == "recent"
-        self.usage_energy_cost_button.set_sensitive(enabled)
-        self.usage_total_cost_button.set_sensitive(enabled)
-        if not enabled and self.usage_graph_mode != "kwh":
-            self.usage_graph_mode = "kwh"
-            self.usage_kwh_button.set_active(True)
+    def _update_usage_cost_controls(self):
+        series = (self._usage_dashboard_insight or {}).get("chart_series", {})
+        for mode, button in (
+            ("energy_cost_gbp", self.usage_energy_cost_button),
+            ("total_cost_gbp", self.usage_total_cost_button),
+        ):
+            data = series.get((self.usage_period_mode, mode))
+            enabled = data is not None and any(value is not None for value in data[0])
+            button.set_sensitive(enabled)
+            if not enabled and self.usage_graph_mode == mode:
+                # The caller will render the new series once after this reset.
+                self.usage_graph_mode = "kwh"
+                self.usage_kwh_button.set_active(True)
 
-    def _update_spend_accuracy_ui(self, daily_costs, synced_at, complete_count=None):
-        if complete_count is None:
-            complete_count = len(self._get_complete_daily_costs(daily_costs, synced_at))
-        total_days = len(daily_costs)
+    def _update_spend_accuracy_ui(self, total_days, complete_count, totals):
         incomplete_days = max(0, total_days - complete_count)
-
         if complete_count:
             self.spending_group.set_title("Historical Spend")
-            totals = sum(day.get("total_cost_gbp") is not None for day in get_complete_daily_costs(daily_costs, synced_at))
             self.spending_group.set_description(
                 f"{complete_count} days with matched energy rates · {totals} with standing charges · {incomplete_days} incomplete."
             )
             self.cost_trend_row.set_subtitle(
-                "Compares the latest seven complete matched days with the previous seven."
+                "Compares the latest seven complete days with the previous seven." if totals >= 14
+                else "Needs 14 complete days including standing charges."
             )
             return
 
@@ -3216,6 +3210,8 @@ class MainWindow(Adw.ApplicationWindow):
             return " · ".join(notes)
         if day.get("total_cost_gbp") is not None:
             return "Matched historical rates"
+        if day.get("energy_cost_gbp") is not None:
+            return "Standing charge unavailable"
         return ""
 
     def _update_usage_chart_accessible_summary(self):
@@ -3344,9 +3340,6 @@ class MainWindow(Adw.ApplicationWindow):
         bar_width = width / len(self.usage_chart_points)
         left = self.usage_chart_margin_left + self.usage_chart_selected_index * bar_width
         adjustment.clamp_page(left - 4, left + bar_width + 4)
-
-    def _get_complete_daily_costs(self, daily_costs, synced_at):
-        return get_complete_daily_costs(daily_costs, synced_at)
 
     def _refresh_standing_charge_background(self, selected_tariff_code):
         if selected_tariff_code in self._standing_charge_fetches:

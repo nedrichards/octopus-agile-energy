@@ -42,12 +42,12 @@ class PaidRateChart(Gtk.Box):
         self.history_span.add_css_class("dim-label")
         header.append(self.history_span)
         self.append(header)
-        overlay = Gtk.Overlay()
+        self.plot = Gtk.Overlay(visible=False)
         self._base_area = Gtk.DrawingArea()
         self._base_area.set_hexpand(True)
         self._base_area.set_content_height(200)
         self._base_area.set_draw_func(weak_callback(self._draw))
-        overlay.set_child(self._base_area)
+        self.plot.set_child(self._base_area)
         self.area = Gtk.DrawingArea()
         self.area.set_content_height(200)
         self.area.set_hexpand(True)
@@ -70,8 +70,8 @@ class PaidRateChart(Gtk.Box):
         drag.connect("cancel", weak_callback(self._drag_cancel))
         self.area.add_controller(drag)
         drag.group(click)
-        overlay.add_overlay(self.area)
-        self.append(overlay)
+        self.plot.add_overlay(self.area)
+        self.append(self.plot)
         self.coverage_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         icon = Gtk.Image.new_from_icon_name("dialog-information-symbolic")
         icon.set_valign(Gtk.Align.START)
@@ -111,6 +111,8 @@ class PaidRateChart(Gtk.Box):
         self.area.queue_draw()
 
     def set_history(self, history, presentation=None):
+        if hasattr(self, "_period_data") and self.history == history:
+            return
         index = self.period.get_selected()
         previous = self.period_options[index][0] if index < len(self.period_options) else None
         self.history = history
@@ -142,7 +144,7 @@ class PaidRateChart(Gtk.Box):
         coverage = self._period_data["coverage"]
         self.coverage.set_text(coverage)
         self.coverage_box.set_visible(bool(coverage))
-        self.area.set_visible(len(self.points) > 1)
+        self.plot.set_visible(len(self.points) > 1)
         self.selected = next((i for i, point in enumerate(self.points) if point[0] == selected_date),
                              max(0, len(self.points) - 1))
         self._invalidate_static()

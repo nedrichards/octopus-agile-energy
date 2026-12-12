@@ -31,48 +31,38 @@ def get_series_trend_pct(values):
     return ((recent_avg - previous_avg) / previous_avg) * 100.0
 
 
-def add_usage_cost_insights(insight, synced_at, daily_costs, avg_unit_price, standing_charge_gbp):
+def add_usage_cost_insights(insight, complete_daily_costs, avg_unit_price, standing_charge_gbp):
+    """Use the worker's matched days and round only the final display values."""
     insight = dict(insight)
-    avg_daily = 0.0
-    if insight["avg_text"] != "—":
-        avg_daily = float(insight["avg_text"].split(" ")[0])
-
-    if daily_costs:
-        complete_daily_costs = get_complete_daily_costs(daily_costs, synced_at)
-        if complete_daily_costs:
-            energy_totals = [float(day.get("energy_cost_gbp", 0.0)) for day in complete_daily_costs]
-            totals = [float(day["total_cost_gbp"]) for day in complete_daily_costs
-                      if day.get("total_cost_gbp") is not None]
-            avg_daily_energy_cost = sum(energy_totals) / len(energy_totals)
-            cost_trend_pct = get_series_trend_pct(totals)
-            insight["daily_cost_text"] = f"{format_gbp(avg_daily_energy_cost)}/day"
-            insight["daily_total_cost_text"] = "—"
-            insight["cost_trend_text"] = "—" if cost_trend_pct is None else f"{cost_trend_pct:+.1f}%"
-            insight["monthly_cost_text"] = "—"
-            if totals:
-                avg_daily_cost = sum(totals) / len(totals)
-                insight["daily_total_cost_text"] = f"{format_gbp(avg_daily_cost)}/day"
-                insight["monthly_cost_text"] = format_gbp(avg_daily_cost * 30.0, decimals=0)
-            return insight
-
-    if avg_unit_price is None or insight["avg_text"] == "—":
-        insight.update(daily_cost_text="—", daily_total_cost_text="—", cost_trend_text="—", monthly_cost_text="—")
+    energy = [float(day["energy_cost_gbp"]) for day in complete_daily_costs]
+    totals = [float(day["total_cost_gbp"]) for day in complete_daily_costs
+              if day.get("total_cost_gbp") is not None]
+    trend = get_series_trend_pct(totals)
+    insight.update(
+        complete_cost_count=len(energy),
+        complete_total_count=len(totals),
+        has_complete_costs=bool(energy),
+        daily_cost_text="—",
+        daily_total_cost_text="—",
+        cost_trend_text="—" if trend is None else f"{trend:+.1f}%",
+        monthly_cost_text="—",
+    )
+    if energy:
+        daily_energy = sum(energy) / len(energy)
+        daily_total = sum(totals) / len(totals) if totals else None
+    elif avg_unit_price is not None and insight["avg_daily_kwh"] is not None:
+        daily_energy = insight["avg_daily_kwh"] * avg_unit_price
+        daily_total = daily_energy + standing_charge_gbp if standing_charge_gbp is not None else None
+    else:
         return insight
-    avg_daily_energy_cost = avg_daily * avg_unit_price
-    if standing_charge_gbp is None:
-        insight.update(daily_cost_text=f"{format_gbp(avg_daily_energy_cost)}/day", daily_total_cost_text="—",
-                       cost_trend_text="—", monthly_cost_text="—")
-        return insight
-    avg_daily_total_cost = avg_daily_energy_cost + standing_charge_gbp
-    monthly_cost = avg_daily_total_cost * 30.0
-    insight["daily_cost_text"] = "—" if insight["avg_text"] == "—" else f"{format_gbp(avg_daily_energy_cost)}/day"
-    insight["daily_total_cost_text"] = "—" if insight["avg_text"] == "—" else f"{format_gbp(avg_daily_total_cost)}/day"
-    insight["cost_trend_text"] = "—"
-    insight["monthly_cost_text"] = "—" if insight["monthly_text"] == "—" else format_gbp(monthly_cost, decimals=0)
+    insight["daily_cost_text"] = f"{format_gbp(daily_energy)}/day"
+    if daily_total is not None:
+        insight["daily_total_cost_text"] = f"{format_gbp(daily_total)}/day"
+        insight["monthly_cost_text"] = format_gbp(daily_total * 30, decimals=0)
     return insight
 
 
-def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mode="kwh"):
+def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mode="kwh", *, synced_at=None):
     if period_mode != "recent":
         seasonal = insight.get("seasonal", {})
         month_limit = {
@@ -138,7 +128,7 @@ def get_usage_chart_series(insight, daily_costs, period_mode="recent", graph_mod
             not day
             or day.get("missing_rate_count", 0) != 0
             or day.get(graph_mode) is None
-            or not is_complete_usage_day(date, day.get("sample_count", 0))
+            or not is_complete_usage_day(date, day.get("sample_count", 0), synced_at)
         ):
             points.append(None)
             dates.append(date)

@@ -444,12 +444,13 @@ class UsageRefreshTests(unittest.TestCase):
         window = SimpleNamespace(
             usage_period_mode="12-months",
             usage_graph_mode="kwh",
+            _usage_dashboard_insight={"chart_series": {("recent", "energy_cost_gbp"): ([1.0],)}},
             usage_energy_cost_button=Mock(),
             usage_total_cost_button=Mock(),
             usage_kwh_button=Mock(),
         )
 
-        MainWindow._set_usage_cost_graph_controls_enabled(window, True)
+        MainWindow._update_usage_cost_controls(window)
 
         window.usage_energy_cost_button.set_sensitive.assert_called_once_with(False)
         window.usage_total_cost_button.set_sensitive.assert_called_once_with(False)

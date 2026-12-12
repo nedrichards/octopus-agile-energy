@@ -168,8 +168,8 @@ class UsageBoundaries(unittest.TestCase):
         self.assertNotIn("2026-01-10", insight["summary"])
         self.assertIsNone(get_series_trend_pct([0] * 7 + [2] * 7))
         self.assertEqual(get_series_trend_pct([1] * 7 + [4] * 7), 300)
-        self.assertEqual(add_usage_cost_insights(insight, None, [], 0.2, None)["daily_total_cost_text"], "—")
-        self.assertEqual(add_usage_cost_insights(insight, None, [], None, None)["daily_cost_text"], "—")
+        self.assertEqual(add_usage_cost_insights(insight, [], 0.2, None)["daily_total_cost_text"], "—")
+        self.assertEqual(add_usage_cost_insights(insight, [], None, None)["daily_cost_text"], "—")
 
     def test_one_warm_batch_and_archive_retry(self):
         samples = readings(48)
@@ -243,7 +243,7 @@ class UsageBoundaries(unittest.TestCase):
                 patch("src.ui.main_window.get_api_key") as lookup, patch("src.ui.main_window.GLib.idle_add") as idle:
             MainWindow._load_usage_dashboard_background(
                 window, 1, "test", "tariff", forecast([.1]), previous,
-                {"avg_text": "10 kWh", "monthly_text": "300 kWh"},
+                {"avg_daily_kwh": 10},
             )
         result = idle.call_args.args[3]
         self.assertEqual(result["insight"]["daily_cost_text"], "£1.00/day")
