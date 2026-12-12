@@ -18,6 +18,8 @@ class UsageInsightsTests(unittest.TestCase):
         samples = self._daily_samples(21, lambda day: 10 + day * 0.2)
 
         result = build_usage_insight_data(samples, "2026-03-22T00:00:00Z")
+        self.assertEqual(result["recent_complete_days"], 21)
+        self.assertEqual(result["latest_complete_day"], "2026-03-21")
         self.assertIn("kWh/day", result["avg_text"])
         self.assertIn("%", result["trend_text"])
         self.assertGreater(len(result["chart_points"]), 0)

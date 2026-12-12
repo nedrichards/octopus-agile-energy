@@ -7,7 +7,7 @@ import math
 import os
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import cairo
 import requests
@@ -450,23 +450,17 @@ class MainWindow(Adw.ApplicationWindow):
         row.add_suffix(value_label)
         return row, value_label
 
-    def _create_usage_metric_card(self, title, icon_name):
+    def _create_usage_metric_card(self, title):
         card = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         card.add_css_class("card")
         card.add_css_class("usage-metric-card")
         card.set_hexpand(True)
 
-        heading = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        icon = Gtk.Image.new_from_icon_name(icon_name)
-        icon.add_css_class("dim-label")
-        heading.append(icon)
         title_label = Gtk.Label.new(title)
         title_label.set_halign(Gtk.Align.START)
         title_label.set_wrap(True)
-        title_label.add_css_class("caption")
-        title_label.add_css_class("dim-label")
-        heading.append(title_label)
-        card.append(heading)
+        title_label.add_css_class("heading")
+        card.append(title_label)
 
         value_label = Gtk.Label.new("—")
         value_label.set_halign(Gtk.Align.START)
@@ -822,30 +816,29 @@ class MainWindow(Adw.ApplicationWindow):
         usage_chart_box.add_css_class("card")
         usage_chart_box.set_overflow(Gtk.Overflow.HIDDEN)
         self.usage_chart_box = usage_chart_box
-        usage_page_box.prepend(usage_chart_box)
 
         self.usage_chart_scroller = Gtk.ScrolledWindow.new()
         self.usage_chart_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self.usage_chart_scroller.set_hexpand(True)
         self.usage_chart_scroller.set_propagate_natural_height(True)
 
-        usage_chart_toolbar = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        usage_chart_toolbar.set_hexpand(True)
-        self.usage_chart_toolbar = usage_chart_toolbar
+        usage_chart_toolbar = Adw.WrapBox(child_spacing=8, line_spacing=8)
+        usage_chart_toolbar.set_margin_top(10)
+        usage_chart_toolbar.set_margin_bottom(8)
+        usage_chart_toolbar.set_margin_start(10)
+        usage_chart_toolbar.set_margin_end(10)
 
         self.usage_period_box = Gtk.DropDown.new_from_strings(["30 days", "12 months", "24 months", "5 years"])
         self.usage_period_box.update_property([Gtk.AccessibleProperty.LABEL], ["Usage chart period"])
         self._connect_signal(self.usage_period_box, "notify::selected", self.on_usage_period_changed)
         usage_chart_toolbar.append(self.usage_period_box)
 
-        usage_toolbar_spacer = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        usage_toolbar_spacer.set_hexpand(True)
-        usage_chart_toolbar.append(usage_toolbar_spacer)
+        self.usage_period_box.set_hexpand(True)
+        self.usage_period_box.set_halign(Gtk.Align.START)
 
         usage_chart_mode_box = Gtk.Box.new(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        usage_chart_mode_box.set_halign(Gtk.Align.END)
+        usage_chart_mode_box.set_halign(Gtk.Align.START)
         usage_chart_mode_box.add_css_class("linked")
-        self.usage_chart_mode_box = usage_chart_mode_box
         self.usage_kwh_button = Gtk.ToggleButton.new_with_label("kWh")
         self.usage_kwh_button.set_active(True)
         self.usage_kwh_button.set_tooltip_text("Daily electricity consumption.")
@@ -864,13 +857,7 @@ class MainWindow(Adw.ApplicationWindow):
         usage_chart_toolbar.append(usage_chart_mode_box)
         usage_chart_box.append(usage_chart_toolbar)
 
-        usage_chart_legend = Gtk.FlowBox.new()
-        usage_chart_legend.set_selection_mode(Gtk.SelectionMode.NONE)
-        usage_chart_legend.set_halign(Gtk.Align.START)
-        usage_chart_legend.set_row_spacing(4)
-        usage_chart_legend.set_column_spacing(14)
-        usage_chart_legend.set_min_children_per_line(1)
-        usage_chart_legend.set_max_children_per_line(3)
+        usage_chart_legend = Adw.WrapBox(child_spacing=14, line_spacing=4)
         usage_chart_legend.set_margin_start(12)
         usage_chart_legend.set_margin_end(12)
         usage_chart_legend.set_margin_top(4)
@@ -889,6 +876,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         usage_chart_legend.append(bar_legend)
         usage_chart_legend.append(line_legend)
+        self.confidence_legend = confidence_legend
         usage_chart_legend.append(confidence_legend)
         usage_chart_box.append(usage_chart_legend)
 
@@ -914,6 +902,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_chart_dates = []
         self.usage_chart_daily_data = []
         self.usage_chart_scroller.set_child(self.usage_chart_area)
+        self._connect_signal(self.usage_chart_scroller.get_hadjustment(), "changed", self._reveal_usage_selection)
         self.usage_chart_area.set_has_tooltip(True)
         self._connect_signal(self.usage_chart_area, "query-tooltip", self.on_usage_chart_query_tooltip)
         usage_motion_controller = Gtk.EventControllerMotion.new()
@@ -936,6 +925,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_selected_day_box = usage_selected_day_box
 
         self.usage_selected_day_title = Gtk.Label.new("")
+        self.usage_selected_day_title.set_wrap(True)
         self.usage_selected_day_title.set_halign(Gtk.Align.START)
         self.usage_selected_day_title.add_css_class("heading")
         usage_selected_day_box.append(self.usage_selected_day_title)
@@ -949,54 +939,21 @@ class MainWindow(Adw.ApplicationWindow):
         self._update_usage_chart_accessible_summary()
 
         paid_rate_group = Adw.PreferencesGroup()
-        paid_rate_group.set_title("Rolling 30-day price paid")
-        paid_rate_group.set_description("Your usage-weighted energy price, excluding standing charges.")
+        paid_rate_group.set_title("Price paid over time")
+        paid_rate_group.set_description("30-day average weighted by usage, excluding standing charges.")
         self.paid_rate_chart = PaidRateChart()
         paid_rate_group.add(self.paid_rate_chart)
         usage_content_box.append(paid_rate_group)
 
-        usage_group = Adw.PreferencesGroup()
-        usage_group.set_title("Usage")
-        usage_content_box.append(usage_group)
-
-        self.usage_insights_row = Adw.ActionRow.new()
-        self.usage_insights_row.set_title("Recent usage trends")
-        self.usage_insights_row.set_subtitle("Refresh usage history in Preferences to fill this section.")
-        usage_group.add(self.usage_insights_row)
-
-        self.usage_avg_row = Adw.ActionRow.new()
-        self.usage_avg_row.set_title("Average daily consumption")
-        self.usage_avg_row.add_prefix(Gtk.Image.new_from_icon_name("weather-clear-symbolic"))
-        self.usage_avg_label = Gtk.Label.new("—")
-        self.usage_avg_row.add_suffix(self.usage_avg_label)
-        usage_group.add(self.usage_avg_row)
-
-        self.usage_trend_row = Adw.ActionRow.new()
-        self.usage_trend_row.set_title("Seven-day trend")
-        self.usage_trend_row.add_prefix(Gtk.Image.new_from_icon_name("view-sort-descending-symbolic"))
-        self.usage_trend_label = Gtk.Label.new("—")
-        self.usage_trend_row.add_suffix(self.usage_trend_label)
-        usage_group.add(self.usage_trend_row)
-
-        self.usage_month_row = Adw.ActionRow.new()
-        self.usage_month_row.set_title("Estimated monthly consumption")
-        self.usage_month_row.add_prefix(Gtk.Image.new_from_icon_name("x-office-calendar-symbolic"))
-        self.usage_month_label = Gtk.Label.new("—")
-        self.usage_month_row.add_suffix(self.usage_month_label)
-        usage_group.add(self.usage_month_row)
-
         usage_patterns_group = Adw.PreferencesGroup()
         usage_patterns_group.set_title("Usage Patterns")
         usage_patterns_group.set_description(
-            "Daily demand shape from complete usage data."
+            "Based on complete days of electricity readings."
         )
-        self.usage_patterns_group = usage_patterns_group
-        usage_content_box.append(usage_patterns_group)
 
         self.baseline_load_row = Adw.ActionRow.new()
         self.baseline_load_row.set_title("Always-on baseline")
         self.baseline_load_row.set_subtitle("Waiting for complete usage days.")
-        self.baseline_load_row.add_prefix(Gtk.Image.new_from_icon_name("power-profile-balanced-symbolic"))
         self.baseline_load_label = Gtk.Label.new("—")
         self.baseline_load_row.add_suffix(self.baseline_load_label)
         usage_patterns_group.add(self.baseline_load_row)
@@ -1004,7 +961,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.peak_usage_row = Adw.ActionRow.new()
         self.peak_usage_row.set_title("Peak usage period")
         self.peak_usage_row.set_subtitle("Waiting for usage samples.")
-        self.peak_usage_row.add_prefix(Gtk.Image.new_from_icon_name("appointment-soon-symbolic"))
         self.peak_usage_label = Gtk.Label.new("—")
         self.peak_usage_row.add_suffix(self.peak_usage_label)
         usage_patterns_group.add(self.peak_usage_row)
@@ -1012,7 +968,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.cheap_rate_row = Adw.ActionRow.new()
         self.cheap_rate_row.set_title("Cheap-rate usage")
         self.cheap_rate_row.set_subtitle("Waiting for matched historical rates.")
-        self.cheap_rate_row.add_prefix(Gtk.Image.new_from_icon_name("starred-symbolic"))
         self.cheap_rate_label = Gtk.Label.new("—")
         self.cheap_rate_row.add_suffix(self.cheap_rate_label)
         usage_patterns_group.add(self.cheap_rate_row)
@@ -1021,61 +976,42 @@ class MainWindow(Adw.ApplicationWindow):
         spending_group.set_title("Estimated Spend")
         spending_group.set_description("Waiting for historical usage and rate data.")
         self.spending_group = spending_group
-        usage_content_box.append(spending_group)
 
         self.cost_daily_row = Adw.ActionRow.new()
-        self.cost_daily_row.set_title("Average daily energy spend")
-        self.cost_daily_row.set_subtitle("Energy charges only.")
-        self.cost_daily_row.add_prefix(Gtk.Image.new_from_icon_name("accessories-calculator-symbolic"))
+        self.cost_daily_row.set_title("Daily energy cost")
+        self.cost_daily_row.set_subtitle("Average excluding the standing charge.")
         self.cost_daily_label = Gtk.Label.new("—")
         self.cost_daily_row.add_suffix(self.cost_daily_label)
         spending_group.add(self.cost_daily_row)
 
         self.cost_total_daily_row = Adw.ActionRow.new()
-        self.cost_total_daily_row.set_title("Average daily total spend")
-        self.cost_total_daily_row.set_subtitle("Includes the standing charge.")
-        self.cost_total_daily_row.add_prefix(Gtk.Image.new_from_icon_name("accessories-calculator-symbolic"))
+        self.cost_total_daily_row.set_title("Daily total")
+        self.cost_total_daily_row.set_subtitle("Average including the standing charge.")
         self.cost_total_daily_label = Gtk.Label.new("—")
         self.cost_total_daily_row.add_suffix(self.cost_total_daily_label)
         spending_group.add(self.cost_total_daily_row)
 
         self.cost_trend_row = Adw.ActionRow.new()
-        self.cost_trend_row.set_title("Historical spend trend")
+        self.cost_trend_row.set_title("Weekly change")
         self.cost_trend_row.set_subtitle("Needs 14 complete days with matched historical rates.")
-        self.cost_trend_row.add_prefix(Gtk.Image.new_from_icon_name("view-sort-descending-symbolic"))
         self.cost_trend_label = Gtk.Label.new("—")
         self.cost_trend_row.add_suffix(self.cost_trend_label)
         spending_group.add(self.cost_trend_row)
 
         self.cost_month_row = Adw.ActionRow.new()
-        self.cost_month_row.set_title("Estimated monthly total spend")
-        self.cost_month_row.set_subtitle("Thirty times the average daily total.")
-        self.cost_month_row.add_prefix(Gtk.Image.new_from_icon_name("x-office-spreadsheet-symbolic"))
+        self.cost_month_row.set_title("Monthly estimate")
+        self.cost_month_row.set_subtitle("Based on 30 days at the daily average.")
         self.cost_month_label = Gtk.Label.new("—")
         self.cost_month_row.add_suffix(self.cost_month_label)
         spending_group.add(self.cost_month_row)
-
-        for row in (
-            self.baseline_load_row,
-            self.peak_usage_row,
-            self.cheap_rate_row,
-            self.cost_daily_row,
-            self.cost_total_daily_row,
-            self.cost_trend_row,
-            self.cost_month_row,
-        ):
-            row.set_size_request(-1, 84)
 
         self.usage_updated_label = Gtk.Label.new()
         self.usage_updated_label.set_markup("<span size='small'>Last updated: Never</span>")
         self.usage_updated_label.set_halign(Gtk.Align.END)
         self.usage_updated_label.set_margin_top(10)
         self.usage_updated_label.set_margin_end(10)
-        usage_content_box.append(self.usage_updated_label)
+        self.usage_updated_label.add_css_class("dim-label")
 
-        usage_content_box.remove(usage_patterns_group)
-        usage_content_box.remove(spending_group)
-        usage_content_box.remove(self.usage_updated_label)
         self.usage_details_layout_view = Adw.MultiLayoutView.new()
         self.usage_details_layout_view.set_valign(Gtk.Align.START)
         self.usage_details_layout_view.set_hexpand(True)
@@ -1093,6 +1029,7 @@ class MainWindow(Adw.ApplicationWindow):
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=USAGE_DETAILS_COLUMN_SPACING,
         )
+        wide_usage_details.set_homogeneous(True)
         wide_usage_details.set_valign(Gtk.Align.START)
         patterns_slot = Adw.LayoutSlot.new("usage-patterns")
         patterns_slot.set_hexpand(True)
@@ -1111,17 +1048,14 @@ class MainWindow(Adw.ApplicationWindow):
         usage_content_box.append(self.usage_details_layout_view)
         usage_content_box.append(self.usage_updated_label)
 
-        usage_group.set_visible(False)
         self.usage_overview_pane = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.usage_overview_pane.set_valign(Gtk.Align.START)
         overview_heading = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.usage_overview_title = Gtk.Label.new("Last 30 complete days")
+        self.usage_overview_title = Gtk.Label(label="Recent usage", wrap=True, xalign=0)
         self.usage_overview_title.set_halign(Gtk.Align.START)
         self.usage_overview_title.add_css_class("title-3")
         overview_heading.append(self.usage_overview_title)
-        self.usage_overview_description = Gtk.Label.new(
-            "A recent baseline that does not count today until it is complete."
-        )
+        self.usage_overview_description = Gtk.Label.new()
         self.usage_overview_description.set_halign(Gtk.Align.START)
         self.usage_overview_description.set_xalign(0)
         self.usage_overview_description.set_wrap(True)
@@ -1138,23 +1072,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_metrics = usage_metrics
 
         metric_specs = (
-            ("average", "Daily average", "weather-clear-symbolic"),
-            ("change", "Recent change", "view-sort-descending-symbolic"),
-            ("monthly", "Monthly guide", "x-office-calendar-symbolic"),
-            ("rate", "Cheap-rate use", "starred-symbolic"),
+            ("average", "Daily average"),
+            ("change", "Weekly change"),
+            ("monthly", "Monthly estimate"),
+            ("rate", "Cheap-rate use"),
         )
         self.usage_metric_widgets = {}
-        for index, (key, title, icon_name) in enumerate(metric_specs):
-            card, title_label, value_label, detail_label = self._create_usage_metric_card(
-                title,
-                icon_name,
-            )
+        for index, (key, title) in enumerate(metric_specs):
+            card, title_label, value_label, detail_label = self._create_usage_metric_card(title)
             card.set_vexpand(True)
             usage_metrics.attach(card, index % 2, index // 2, 1, 1)
             self.usage_metric_widgets[key] = (title_label, value_label, detail_label)
         self.usage_overview_pane.append(usage_metrics)
 
-        usage_page_box.remove(usage_chart_box)
         self.usage_layout_view = Adw.MultiLayoutView.new()
         self.usage_layout_view.set_valign(Gtk.Align.START)
         self.usage_layout_view.set_hexpand(True)
@@ -1658,20 +1588,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.plan_page_box.set_margin_end(margin)
         self.usage_content_box.set_spacing(12 if compact else USAGE_COLUMN_SPACING)
         self.usage_clamp.set_margin_top(20 if compact else 28)
-
-        switcher_padding = 8 if compact else 10
-        for switcher in (self.usage_period_box, self.usage_chart_mode_box):
-            switcher.set_margin_top(switcher_padding)
-            switcher.set_margin_bottom(switcher_padding)
-            switcher.set_margin_start(switcher_padding)
-            switcher.set_margin_end(switcher_padding)
-        usage_chart_compact = is_compact_width(usage_chart_width)
-        self.usage_chart_toolbar.set_orientation(
-            Gtk.Orientation.VERTICAL if usage_chart_compact else Gtk.Orientation.HORIZONTAL
-        )
-        self.usage_period_box.set_halign(
-            Gtk.Align.START if usage_chart_compact else Gtk.Align.FILL
-        )
 
         self.time_label.set_halign(Gtk.Align.CENTER if compact else Gtk.Align.END)
         self.time_label.set_margin_top(4)
@@ -2727,12 +2643,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._usage_dashboard_insight = insight
         self._usage_daily_costs = daily_costs
-        self.usage_insights_row.set_subtitle(insight["summary"])
         self._set_usage_cost_graph_controls_enabled(insight["has_complete_costs"])
         self._update_spend_accuracy_ui(daily_costs, synced_at, insight["complete_cost_count"])
-        self.usage_avg_label.set_text(insight["avg_text"])
-        self.usage_trend_label.set_text(insight["trend_text"])
-        self.usage_month_label.set_text(insight["monthly_text"])
         self.baseline_load_label.set_text(insight["baseline_text"])
         self.baseline_load_row.set_subtitle(insight["baseline_detail"])
         self.peak_usage_label.set_text(insight["peak_text"])
@@ -2756,7 +2668,7 @@ class MainWindow(Adw.ApplicationWindow):
             seasonal = insight.get("seasonal", {})
             self.usage_overview_title.set_text("Seasonal context")
             self.usage_overview_description.set_text(
-                "Date-aligned comparisons describe household demand without attributing it to weather."
+                "Daily averages for the same period in different years."
             )
             values = (
                 ("average", "Last 28 days", seasonal.get("recent_average_text", "—"), "Complete days only"),
@@ -2770,14 +2682,18 @@ class MainWindow(Adw.ApplicationWindow):
                 ),
             )
         else:
-            self.usage_overview_title.set_text("Up to 30 complete days")
-            self.usage_overview_description.set_text(
-                "A recent baseline that does not count today until it is complete."
-            )
+            self.usage_overview_title.set_text("Recent usage")
+            count = insight.get("recent_complete_days", 0)
+            if count:
+                latest = date.fromisoformat(insight["latest_complete_day"])
+                coverage = f"{count} complete days to {latest.day} {latest:%B %Y}"
+            else:
+                coverage = insight.get("summary", "")
+            self.usage_overview_description.set_text(coverage)
             values = (
-                ("average", "Daily average", insight.get("avg_text", "—"), "Up to 30 complete days"),
-                ("change", "Seven-day change", insight.get("trend_text", "—"), "Compared with the previous seven complete days"),
-                ("monthly", "Monthly guide", insight.get("monthly_text", "—"), "Thirty times the daily average"),
+                ("average", "Daily average", insight.get("avg_text", "—").removesuffix("/day"), "Per complete day"),
+                ("change", "Weekly change", insight.get("trend_text", "—"), "Compared with the previous 7 days"),
+                ("monthly", "Monthly estimate", insight.get("monthly_text", "—"), "Based on 30 days"),
                 ("rate", "Cheap-rate use", insight.get("cheap_rate_text", "—"), insight.get("cheap_rate_detail", "")),
             )
 
@@ -2826,9 +2742,9 @@ class MainWindow(Adw.ApplicationWindow):
             self.usage_chart_selected_index = -1
         self.usage_chart_hovered_index = -1
         seasonal = self.usage_period_mode != "recent"
-        self.usage_chart_legend_bar_label.set_text(
-            "Monthly daily average" if seasonal else "Daily usage"
-        )
+        daily_label = "Daily usage" if self.usage_graph_mode == "kwh" else "Daily cost"
+        self.usage_chart_legend_bar_label.set_text("Daily average" if seasonal else daily_label)
+        self.confidence_legend.set_visible(any(self._usage_day_has_lower_confidence(day) for day in chart_daily_data))
         self.usage_chart_legend_line_label.set_text(
             "3-month average" if seasonal else "7-day average"
         )
@@ -2837,6 +2753,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self._update_usage_selected_day_detail()
         self._set_usage_chart_layout(self._current_usage_chart_width())
+        self._reveal_usage_selection(self.usage_chart_scroller.get_hadjustment())
         self._queue_usage_chart_static_draw()
         chart_signature = (
             self.usage_period_mode,
@@ -3120,9 +3037,6 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def _set_usage_metric_placeholders(self):
-        self.usage_avg_label.set_text("—")
-        self.usage_trend_label.set_text("—")
-        self.usage_month_label.set_text("—")
         self.baseline_load_label.set_text("—")
         self.baseline_load_row.set_subtitle("Waiting for complete usage days.")
         self.peak_usage_label.set_text("—")
@@ -3156,6 +3070,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_usage_updated_label(None)
         self._set_usage_cost_graph_controls_enabled(False)
         self._set_usage_chart_layout(self._current_usage_chart_width())
+        self._reveal_usage_selection(self.usage_chart_scroller.get_hadjustment())
         self._queue_usage_chart_static_draw()
 
     def _set_usage_cost_graph_controls_enabled(self, enabled):
@@ -3205,7 +3120,7 @@ class MainWindow(Adw.ApplicationWindow):
         for area in (self.usage_chart_base_area, self.usage_chart_interaction_area):
             area.set_content_width(content_width)
             area.set_content_height(content_height)
-        self.usage_chart_margin_left = 38 if compact else 45
+        self.usage_chart_margin_left = 50
         self.usage_chart_margin_right = 10 if compact else 15
         self.usage_chart_margin_top = 16 if compact else 20
         self.usage_chart_margin_bottom = 26 if compact else 30
@@ -3476,11 +3391,18 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             return False
 
-        width = self.usage_chart_area.get_width() - self.usage_chart_margin_left - self.usage_chart_margin_right
+        self._reveal_usage_selection(self.usage_chart_scroller.get_hadjustment())
+        return True
+
+    def _reveal_usage_selection(self, adjustment):
+        if not self.usage_chart_points or self.usage_chart_selected_index < 0:
+            return
+        width = adjustment.get_upper() - self.usage_chart_margin_left - self.usage_chart_margin_right
+        if width <= 0 or adjustment.get_page_size() <= 0:
+            return
         bar_width = width / len(self.usage_chart_points)
         left = self.usage_chart_margin_left + self.usage_chart_selected_index * bar_width
-        self.usage_chart_scroller.get_hadjustment().clamp_page(left - 4, left + bar_width + 4)
-        return True
+        adjustment.clamp_page(left - 4, left + bar_width + 4)
 
     def _get_complete_daily_costs(self, daily_costs, synced_at):
         return get_complete_daily_costs(daily_costs, synced_at)

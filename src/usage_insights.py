@@ -80,6 +80,8 @@ def _build_usage_insight_data(parsed_samples, synced_at):
 
     return {
         "summary": summary,
+        "recent_complete_days": len(recent_complete_values),
+        "latest_complete_day": complete_days[-1][0],
         "avg_text": f"{avg_daily:.2f} kWh/day",
         "trend_text": "—" if trend_pct is None else f"{trend_pct:+.1f}%",
         "monthly_text": f"{(avg_daily * 30.0):.0f} kWh",
