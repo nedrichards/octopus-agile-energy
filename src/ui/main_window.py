@@ -208,10 +208,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.network_monitor = Gio.NetworkMonitor.get_default()
         self._network_handler_id = self.network_monitor.connect("network-changed", self._on_network_changed)
 
-        key_controller = Gtk.EventControllerKey.new()
-        self._connect_signal(key_controller, "key-pressed", self.on_key_pressed)
-        self.add_controller(key_controller)
-
         self.create_actions()
         self.setup_ui()
         self._refresh_adaptive_layout()
@@ -411,7 +407,7 @@ class MainWindow(Adw.ApplicationWindow):
         help_action = Gio.SimpleAction.new("show-help-overlay", None)
         self._connect_signal(help_action, "activate", self.on_show_help_overlay)
         self._add_action(help_action)
-        self.get_application().set_accels_for_action("app.show-help-overlay", ["question"])
+        self.get_application().set_accels_for_action("app.show-help-overlay", ["<primary>question", "question"])
 
     def on_find_cheapest_action(self, action, param):
         """
@@ -477,23 +473,11 @@ class MainWindow(Adw.ApplicationWindow):
         card.append(detail_label)
         return card, title_label, value_label, detail_label
 
-    def on_key_pressed(self, controller, keyval, keycode, modifier):
-        """
-        Handles key press events for the main window.
-        """
-        if keyval == Gdk.KEY_question:
-            self.on_show_help_overlay(None, None)
-            return True
-
-        return False
-
     def on_show_help_overlay(self, action, param):
         builder = Gtk.Builder.new_from_resource(
-            "/com/nedrichards/octopusagile/gtk/help-overlay.ui"
+            "/com/nedrichards/octopusagile/gtk/keyboard-shortcuts.ui"
         )
-        help_window = builder.get_object("help_overlay")
-        help_window.set_transient_for(self)
-        help_window.present()
+        builder.get_object("shortcuts").present(self)
 
     def on_about_action(self, action, param):
         """

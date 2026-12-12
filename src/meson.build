@@ -71,11 +71,6 @@ install_data(
 )
 
 install_data(
-  'gtk/help-overlay.ui',
-  install_dir: moduledir / 'gtk'
-)
-
-install_data(
   [
     '../data/gb-electricity-regions.geojson',
     '../data/NORTHERN_POWERGRID_OPEN_DATA_LICENCE_v1.0.txt',

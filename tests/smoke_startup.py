@@ -143,6 +143,12 @@ def smoke(resource_path):
                         assert not spin.plus_button.get_sensitive()
                         spin.set_value(initial)
 
+                if width == 390:
+                    application.activate_action("show-help-overlay", None)
+                    shortcuts = window.get_visible_dialog()
+                    assert isinstance(shortcuts, Adw.ShortcutsDialog)
+                    shortcuts.force_close()
+
                 # Exercise an actual one-shot clock callback and re-arm it.
                 window._next_price_refresh_at = datetime.now(UTC) + timedelta(milliseconds=100)
                 with patch.object(window, "_on_data_fetch_timer") as due:
