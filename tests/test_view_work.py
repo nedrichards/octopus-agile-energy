@@ -33,14 +33,15 @@ class ViewWorkTests(unittest.TestCase):
     def test_fast_usage_result_cancels_loading_before_showing_content_or_setup(self):
         for state in ("content", "empty"):
             window = SimpleNamespace(_usage_loading_delay_id=42, usage_loading_spinner=Mock(),
-                                     usage_state_stack=Mock(), usage_empty_title=Mock(),
-                                     usage_empty_description=Mock())
+                                     usage_state_stack=Mock(), usage_empty_page=Mock())
             window._cancel_usage_loading_delay = lambda window=window: MainWindow._cancel_usage_loading_delay(window)
             with patch("src.ui.main_window.GLib.source_remove") as remove:
                 if state == "content":
                     MainWindow._set_usage_content_state(window)
                 else:
                     MainWindow._set_usage_empty_state(window, "Missing key", "Add a key")
+                    window.usage_empty_page.set_title.assert_called_once_with("Missing key")
+                    window.usage_empty_page.set_description.assert_called_once_with("Add a key")
             remove.assert_called_once_with(42)
             self.assertIsNone(window._usage_loading_delay_id)
             window.usage_state_stack.set_visible_child_name.assert_called_once_with(state)

@@ -761,7 +761,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.usage_state_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.usage_state_stack.set_transition_duration(200)
         self.usage_state_stack.add_named(self._build_usage_empty_page(), "empty")
-        self.usage_state_stack.add_named(self._build_usage_loading_page(), "loading")
+        usage_loading, self.usage_loading_spinner = self._build_loading_page(
+            "Loading usage history", "Matching smart meter readings to your tariff."
+        )
+        self.usage_state_stack.add_named(usage_loading, "loading")
         self.usage_state_stack.add_named(usage_scroll, "content")
         self.usage_state_stack.add_named(Gtk.Box.new(Gtk.Orientation.VERTICAL, 0), "pending")
         self.usage_state_stack.set_visible_child_name("pending")
@@ -1110,7 +1113,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.price_state_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.price_state_stack.set_transition_duration(200)
         self.price_state_stack.add_named(scrolled_content, "content")
-        self.price_state_stack.add_named(self._build_price_loading_page(), "loading")
+        price_loading, self.price_loading_spinner = self._build_loading_page(
+            "Loading prices", "Fetching current and upcoming rates."
+        )
+        self.price_state_stack.add_named(price_loading, "loading")
         self.price_state_stack.add_named(self._build_price_empty_page(), "empty")
         self.price_state_stack.set_visible_child_name("loading")
 
@@ -1402,44 +1408,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._usage_chart_surface = None
 
     def _build_usage_empty_page(self):
-        clamp = Adw.Clamp.new()
-        box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        box.set_margin_top(24)
-        box.set_margin_bottom(24)
-        box.set_margin_start(24)
-        box.set_margin_end(24)
-        clamp.set_child(box)
-
-        artwork = Gtk.Picture.new_for_resource("/com/nedrichards/octopusagile/assets/setup-tour-illustration.png")
-        artwork.set_hexpand(True)
-        artwork.set_size_request(-1, 190)
-        artwork.set_content_fit(Gtk.ContentFit.CONTAIN)
-        artwork.set_accessible_role(Gtk.AccessibleRole.PRESENTATION)
-        box.append(artwork)
-
-        self.usage_empty_title = Gtk.Label.new("Usage history needs account access")
-        self.usage_empty_title.add_css_class("title-1")
-        self.usage_empty_title.set_wrap(True)
-        self.usage_empty_title.set_xalign(0)
-        box.append(self.usage_empty_title)
-
-        self.usage_empty_description = Gtk.Label.new(
-            "Add your Octopus API key and account number in Preferences to show usage history and spend. "
-            "Manual tariff setup still works for prices."
-        )
-        self.usage_empty_description.add_css_class("body")
-        self.usage_empty_description.add_css_class("dim-label")
-        self.usage_empty_description.set_wrap(True)
-        self.usage_empty_description.set_xalign(0)
-        box.append(self.usage_empty_description)
-
-        usage_empty_button = Gtk.Button.new_with_label("Open Preferences")
-        usage_empty_button.add_css_class("suggested-action")
-        usage_empty_button.set_halign(Gtk.Align.START)
-        usage_empty_button.set_action_name("app.preferences")
-        box.append(usage_empty_button)
-
-        return clamp
+        page = Adw.StatusPage.new()
+        page.set_icon_name("avatar-default-symbolic")
+        button = Gtk.Button.new_with_label("Open Preferences")
+        button.add_css_class("suggested-action")
+        button.add_css_class("pill")
+        button.set_halign(Gtk.Align.CENTER)
+        button.set_action_name("app.preferences")
+        page.set_child(button)
+        self.usage_empty_page = page
+        return page
 
     def _build_price_empty_page(self):
         page = Adw.StatusPage.new()
@@ -1452,6 +1430,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.price_empty_button = Gtk.Button.new_with_label("Try Again")
         self.price_empty_button.add_css_class("suggested-action")
+        self.price_empty_button.add_css_class("pill")
         self.price_empty_button.set_halign(Gtk.Align.CENTER)
         self.price_empty_button.set_action_name("app.refresh")
         page.set_child(self.price_empty_button)
@@ -1459,52 +1438,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.price_empty_page = page
         return page
 
-    def _build_price_loading_page(self):
-        page = Adw.StatusPage.new()
-        page.set_vexpand(True)
-        page.set_icon_name("view-refresh-symbolic")
-        page.set_title("Loading prices")
-        page.set_description("Fetching current and upcoming tariff prices.")
-
-        self.price_loading_spinner = Gtk.Spinner.new()
-        self.price_loading_spinner.set_size_request(32, 32)
-        self.price_loading_spinner.set_halign(Gtk.Align.CENTER)
-        page.set_child(self.price_loading_spinner)
-
-        return page
-
-    def _build_usage_loading_page(self):
-        clamp = Adw.Clamp.new()
-        box = Gtk.Box.new(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        box.set_valign(Gtk.Align.CENTER)
-        box.set_margin_top(24)
-        box.set_margin_bottom(24)
-        box.set_margin_start(24)
-        box.set_margin_end(24)
-        clamp.set_child(box)
-
-        self.usage_loading_spinner = Gtk.Spinner.new()
-        self.usage_loading_spinner.set_size_request(48, 48)
-        self.usage_loading_spinner.set_halign(Gtk.Align.CENTER)
-        box.append(self.usage_loading_spinner)
-
-        self.usage_loading_title = Gtk.Label.new("Loading usage history")
-        self.usage_loading_title.add_css_class("title-2")
-        self.usage_loading_title.set_justify(Gtk.Justification.CENTER)
-        self.usage_loading_title.set_wrap(True)
-        box.append(self.usage_loading_title)
-
-        self.usage_loading_description = Gtk.Label.new(
-            "Fetching recent smart meter readings and matching them to your tariff. "
-            "This can take a moment after the app has been closed for a while."
-        )
-        self.usage_loading_description.add_css_class("body")
-        self.usage_loading_description.add_css_class("dim-label")
-        self.usage_loading_description.set_justify(Gtk.Justification.CENTER)
-        self.usage_loading_description.set_wrap(True)
-        box.append(self.usage_loading_description)
-
-        return clamp
+    @staticmethod
+    def _build_loading_page(title, description):
+        page = Adw.StatusPage(title=title, description=description)
+        spinner = Gtk.Spinner.new()
+        spinner.set_size_request(32, 32)
+        spinner.set_halign(Gtk.Align.CENTER)
+        page.set_child(spinner)
+        return page, spinner
 
     def on_window_width_changed(self, widget, _pspec):
         self._queue_adaptive_layout()
@@ -2608,12 +2549,11 @@ class MainWindow(Adw.ApplicationWindow):
                 self._usage_dashboard_insight = None
                 self._usage_daily_costs = []
                 if state == "key-required":
-                    self._set_usage_empty_state("Usage history needs an API key",
-                        "Add your Octopus API key and account number in Preferences to show usage history and spend. "
-                        "Manual tariff setup still works for prices.")
+                    self._set_usage_empty_state("Connect your account",
+                        "Add your Octopus API key and account number to see your usage and costs.")
                 elif state == "account-required":
-                    self._set_usage_empty_state("Usage history needs your account number",
-                        "Add your Octopus account number in Preferences to show usage history and spend.")
+                    self._set_usage_empty_state("Add your account number",
+                        "Enter the account number from your Octopus bill to see your usage and costs.")
                 elif state == "keyring-error":
                     self._set_usage_empty_state("Unable to access your saved API key",
                         "Unlock your keyring or check that the password service is available, then refresh usage history again.")
@@ -2776,8 +2716,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _set_usage_empty_state(self, title, description):
         self._cancel_usage_loading_delay()
         self.usage_loading_spinner.stop()
-        self.usage_empty_title.set_text(title)
-        self.usage_empty_description.set_text(description)
+        self.usage_empty_page.set_title(title)
+        self.usage_empty_page.set_description(description)
         self.usage_state_stack.set_visible_child_name("empty")
 
     def _set_price_empty_state(
