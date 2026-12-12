@@ -48,10 +48,12 @@ def rates_cover_expected_horizon(rates, now: datetime, tariff_type: str = "") ->
                 valid_from = datetime.fromisoformat(valid_from)
             if isinstance(valid_to, str):
                 valid_to = datetime.fromisoformat(valid_to)
-            if valid_from.tzinfo is None:
-                valid_from = valid_from.replace(tzinfo=UTC)
-            if valid_to.tzinfo is None:
-                valid_to = valid_to.replace(tzinfo=UTC)
+            if valid_from.tzinfo is None or valid_to.tzinfo is None:
+                continue
+            valid_from = valid_from.astimezone(UTC)
+            valid_to = valid_to.astimezone(UTC)
+            if any(t.minute not in (0, 30) or t.second or t.microsecond for t in (valid_from, valid_to)):
+                continue
         except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
             continue
         if valid_to > valid_from:

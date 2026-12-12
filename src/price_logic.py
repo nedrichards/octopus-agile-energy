@@ -139,8 +139,6 @@ def build_dual_register_price_windows(
     # https://octopus.energy/help-and-faqs/articles/what-is-an-economy-7-meter-and-tariff/
     night_start=time(0, 30),
     night_end=time(7, 30),
-    *,
-    respect_validity=False,
 ):
     """
     Expands day/night unit-rate records into the half-hour windows used by the chart.
@@ -149,23 +147,16 @@ def build_dual_register_price_windows(
     """
     current = _floor_to_half_hour(period_start.astimezone(UTC))
     period_end = period_end.astimezone(UTC)
-    if respect_validity:
-        day_lookup = _dated_register_lookup(day_rates)
-        night_lookup = _dated_register_lookup(night_rates)
-    else:
-        day_rate = _representative_register_rate(day_rates, current, period_end)
-        night_rate = _representative_register_rate(night_rates, current, period_end)
+    day_lookup = _dated_register_lookup(day_rates)
+    night_lookup = _dated_register_lookup(night_rates)
     prices = []
 
     while current < period_end:
         next_slot = current + timedelta(minutes=30)
         night = _is_night_slot(current, night_start, night_end)
-        if respect_validity:
-            starts, ranges = night_lookup if night else day_lookup
-            index = bisect_right(starts, current) - 1
-            rate = ranges[index][2] if index >= 0 and next_slot <= ranges[index][1] else None
-        else:
-            rate = night_rate if night else day_rate
+        starts, ranges = night_lookup if night else day_lookup
+        index = bisect_right(starts, current) - 1
+        rate = ranges[index][2] if index >= 0 and next_slot <= ranges[index][1] else None
         if rate:
             prices.append({
                 'valid_from': current.isoformat().replace("+00:00", "Z"),
@@ -189,33 +180,69 @@ def _is_night_slot(value, night_start, night_end):
     return slot_time >= night_start or slot_time < night_end
 
 
-def _representative_register_rate(rates, period_start, period_end):
-    parsed_rates = []
-    for rate in rates:
+def unambiguous_rates(records):
+    """An API can return parallel payment variants. Never use response order to price a conflict."""
+    by_start = {}
+    for rate in records:
         parsed = _parse_rate_window(rate)
-        if not parsed:
+        if not parsed or parsed[0] >= parsed[1]:
             continue
+        try:
+            value = float(rate["value_inc_vat"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not isfinite(value):
+            continue
+        start, end = parsed
+        if start in by_start:
+            prior = by_start[start]
+            if (prior is None or not isclose(float(prior["value_inc_vat"]), value, rel_tol=0, abs_tol=1e-12)
+                    or _parse_rate_window(prior)[1] != end):
+                by_start[start] = None
+                continue
+        by_start[start] = rate
+    # A later record supersedes an open-ended predecessor, even when
+    # conflicting variants make the later price unknown.
+    ordered = sorted(by_start.items())
+    result = []
+    for index, (_start, rate) in enumerate(ordered):
+        if rate is None:
+            continue
+        if index + 1 < len(ordered):
+            next_start = ordered[index + 1][0]
+            if _parse_rate_window(rate)[1] > next_start:
+                rate = {**rate, "valid_to": next_start.isoformat()}
+        result.append(rate)
+    return result
 
-        valid_from, valid_to = parsed
-        if valid_from < period_end and period_start < valid_to:
-            parsed_rates.append((rate, valid_from, valid_to))
 
-    if not parsed_rates:
-        return None
+def current_rate_record(records, now):
+    starts, ranges = _dated_register_lookup(records)
+    index = bisect_right(starts, now) - 1
+    return ranges[index][2] if index >= 0 and now < ranges[index][1] else None
 
-    current_rate = next(
-        (rate for rate, valid_from, valid_to in parsed_rates if valid_from <= period_start < valid_to),
-        None,
-    )
-    if current_rate:
-        return current_rate
 
-    return min(parsed_rates, key=lambda item: item[1])[0]
+def normalize_forecast(records, period=None):
+    result = []
+    for rate in unambiguous_rates(records):
+        start, end = _parse_rate_window(rate)
+        if start != _floor_to_half_hour(start) or (rate.get("valid_to") is not None and end != _floor_to_half_hour(end)):
+            continue
+        step = timedelta(minutes=30)
+        if period:
+            start, end = max(start, period[0]), min(end, period[1])
+        elif end - start != step:
+            continue
+        while end - start >= step:
+            result.append({"valid_from": start.isoformat(), "valid_to": (start + step).isoformat(),
+                           "value_inc_vat": float(rate["value_inc_vat"])})
+            start += step
+    return result
 
 
 def _dated_register_lookup(rates):
     ranges = []
-    for rate in rates:
+    for rate in unambiguous_rates(rates):
         parsed = _parse_rate_window(rate)
         if parsed and parsed[0] < parsed[1] and "value_inc_vat" in rate:
             ranges.append((*parsed, rate))
@@ -228,15 +255,14 @@ def _parse_rate_window(rate):
         valid_from = datetime.fromisoformat(rate['valid_from'])
         valid_to = (
             datetime.fromisoformat(rate['valid_to'])
-            if rate.get('valid_to')
+            if rate.get('valid_to') is not None
             else datetime.max.replace(tzinfo=UTC)
         )
-    except (KeyError, ValueError, TypeError):
+        if valid_from.tzinfo is None or valid_to.tzinfo is None:
+            return None
+        return valid_from.astimezone(UTC), valid_to.astimezone(UTC)
+    except (KeyError, ValueError, TypeError, OverflowError):
         return None
-
-    if valid_from.tzinfo is None or valid_to.tzinfo is None:
-        return None
-    return valid_from, valid_to
 
 
 def build_region_to_tariffs_map(product_data, region_code_to_name):
@@ -252,10 +278,10 @@ def build_region_to_tariffs_map(product_data, region_code_to_name):
         if 'direct_debit_monthly' in tariff_types and 'code' in tariff_types['direct_debit_monthly']:
             tariff_code = tariff_types['direct_debit_monthly']['code']
         else:
-            for payment_method in tariff_types.values():
-                if isinstance(payment_method, dict) and 'code' in payment_method:
-                    tariff_code = payment_method['code']
-                    break
+            alternatives = {method["code"] for method in tariff_types.values()
+                            if isinstance(method, dict) and method.get("code")}
+            if len(alternatives) == 1:
+                tariff_code = alternatives.pop()
 
         if tariff_code:
             region_name = region_code_to_name[region_code]
@@ -268,12 +294,39 @@ def build_region_to_tariffs_map(product_data, region_code_to_name):
 
 
 def infer_tariff_type_from_code(tariff_code):
-    normalized = tariff_code.upper().replace("_", "-")
-    if "INTELLI" in normalized:
-        return "INTELLIGENT"
-    if "GO" in normalized.split("-"):
+    code = tariff_code.upper().replace("_", "-")
+    tokens = set(re.findall(r"[A-Z0-9]+", code))
+    if tokens & {"OUTGOING", "EXPORT", "FLUX", "COSY", "DRIVE"}:
+        return None
+    if code.startswith("E-2R-"):
+        return "DUAL"
+    if tokens & {"INTELLI", "INTELLIGENT"}:
+        return "INTELLIGENT" if "GO" in tokens or "INTELLI" in tokens else None
+    if "GO" in tokens:
         return "GO"
-    return "AGILE"
+    return "AGILE" if "AGILE" in tokens else None
+
+
+def active_product(products, tariff_type, now):
+    candidates = []
+    for product in products:
+        if not isinstance(product, dict) or not isinstance(product.get("code"), str):
+            continue
+        code = product["code"]
+        name = str(product.get("full_name", ""))
+        tokens = set(re.findall(r"[A-Z0-9]+", name.upper()))
+        if product.get("is_export") or tokens & {"OUTGOING", "EXPORT", "FLUX", "COSY", "DRIVE"}:
+            continue
+        if infer_tariff_type_from_code(code) != tariff_type:
+            continue
+        period = _parse_rate_window({"valid_from": product.get("available_from"), "valid_to": product.get("available_to")})
+        if period and period[0] <= now < period[1]:
+            candidates.append((period[0], code, product))
+    if not candidates:
+        return None
+    newest = max(row[0] for row in candidates)
+    matches = {code: product for start, code, product in candidates if start == newest}
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def get_tariff_options(catalogue, region_code, tariff_type, saved_code):

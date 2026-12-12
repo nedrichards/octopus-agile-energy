@@ -38,4 +38,24 @@ def is_complete_usage_day(day_text: str | None, sample_count: int, synced_at=Non
     latest_complete = latest_complete_local_day(synced_at)
     if latest_complete is not None and day > latest_complete:
         return False
-    return sample_count >= expected_half_hours_for_local_day(day)
+    return sample_count == expected_half_hours_for_local_day(day)
+
+
+def sample_start_utc(sample):
+    """Return the unique UTC slot start, rejecting malformed or shifted readings."""
+    try:
+        instant = datetime.fromisoformat(sample["interval_start"])
+        if instant.tzinfo is None:
+            return None
+        instant = instant.astimezone(UTC)
+        if instant.minute not in (0, 30) or instant.second or instant.microsecond:
+            return None
+        if sample.get("interval_end") is not None:
+            end = datetime.fromisoformat(sample["interval_end"])
+            if end.tzinfo is None:
+                return None
+            if end - instant != timedelta(minutes=30):
+                return None
+        return instant
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None

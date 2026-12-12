@@ -1,6 +1,10 @@
 import logging
+import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -67,6 +71,25 @@ def _request_type(url: str) -> str:
             return "unknown"
 
 
+_refresh = ContextVar("account_refresh", default=None)
+
+
+@contextmanager
+def account_refresh(api_key, current):
+    """Share connections and one immutable credential within this worker only."""
+    with requests.Session() as session:
+        token = _refresh.set((session, api_key, current))
+        try:
+            yield
+        finally:
+            _refresh.reset(token)
+
+
+def page_session():
+    scope = _refresh.get()
+    return nullcontext(scope[0]) if scope else requests.Session()
+
+
 def get_json(
     url: str,
     *,
@@ -82,6 +105,11 @@ def get_json(
         OctopusApiError: If authentication is missing or response is not successful.
         requests.exceptions.RequestException: For network-level failures.
     """
+    scope = _refresh.get()
+    if scope and use_api_key:
+        session, api_key, current = scope
+        if not current():
+            raise OctopusApiError("Account changed.")
     auth = None
     if use_api_key or api_key is not None:
         _validate_authenticated_url(url)
@@ -124,3 +152,44 @@ def _extract_error_detail(response):
         return ""
     detail = payload.get("detail")
     return detail if isinstance(detail, str) else ""
+
+
+def fetch_pages(url, *, api_key=None, session=None, limit=20):
+    seen = set()
+    while url:
+        if url in seen or len(seen) >= limit:
+            raise OctopusApiError("Invalid or excessive API pagination.")
+        _validate_authenticated_url(url)
+        seen.add(url)
+        page = get_json(url, api_key=api_key, session=session)
+        records = page.get("results")
+        if not isinstance(records, list) or any(not isinstance(item, dict) for item in records):
+            raise OctopusApiError("Invalid rate or product catalogue.")
+        yield from records
+        url = page.get("next")
+        if url is not None and not isinstance(url, str):
+            raise OctopusApiError("Invalid API pagination.")
+
+
+def load_tariff_catalogue(cache, tariff_type, regions, api_key=None):
+    from .price_logic import active_product, build_region_to_tariffs_map
+
+    if tariff_type == "DUAL":
+        # A dual-register agreement comes from account detection, not a guessed product.
+        return {}
+    base = "https://api.octopus.energy/v1/products/"
+    products, stamp = cache.get("octopus_products_paged")
+    if not isinstance(products, list) or not stamp or time.time() - stamp >= 86400:
+        with requests.Session() as session:
+            products = list(fetch_pages(base, session=session))
+        cache.set("octopus_products_paged", products)
+    target = active_product(products, tariff_type, datetime.now(UTC))
+    if not target:
+        raise OctopusApiError("No unambiguous active import tariff found.")
+    code = target["code"]
+    key = f"octopus_product_{code}"
+    details, stamp = cache.get(key)
+    if api_key or not isinstance(details, dict) or not stamp or time.time() - stamp >= 86400:
+        details = get_json(base + quote(code, safe="-") + "/", use_api_key=tariff_type == "INTELLIGENT", api_key=api_key)
+        cache.set(key, details)
+    return build_region_to_tariffs_map(details, regions)

@@ -551,7 +551,7 @@ def fetch_historical_unit_rates(product_code, tariff_code, period_start, period_
         period_end,
     )
     return build_dual_register_price_windows(
-        day_rates, night_rates, period_start, period_end, respect_validity=True,
+        day_rates, night_rates, period_start, period_end,
     )
 
 
