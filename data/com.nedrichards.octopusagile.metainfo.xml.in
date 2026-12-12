@@ -67,6 +67,17 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.36" date="2026-12-12">
+      <description>
+        <p>This release improves planning, price clarity and adaptive layouts.</p>
+        <ul>
+          <li>Compare starting now using the remaining current period and the overlapping half-hour, with accurate cheapest-time guidance</li>
+          <li>Show prices consistently to two decimal places across Prices, Plan and Usage</li>
+          <li>Fit the full Plan forecast to laptop displays and distinguish time after the finish deadline</li>
+          <li>Improve dual-register rate requests, usage history recovery and chart workspace behaviour</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.35" date="2026-12-03">
       <description>
         <p>Usage shows recent readings and spend while older history imports in the background.</p>

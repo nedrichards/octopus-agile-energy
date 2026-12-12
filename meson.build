@@ -1,5 +1,5 @@
 project('octopusagile',
-          version: '1.0.35',
+          version: '1.0.36',
     meson_version: '>= 1.0.0',
   default_options: [ 'warning_level=2', 'werror=false', ],
 )
