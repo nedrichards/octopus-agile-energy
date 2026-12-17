@@ -3,6 +3,7 @@
   <gresource prefix="/com/nedrichards/octopusagile">
     <file>assets/setup-complete-illustration.png</file>
     <file>assets/setup-tour-illustration.png</file>
+    <file>icons/scalable/actions/agile-rates-usage-symbolic.svg</file>
     <file preprocess="xml-stripblanks">gtk/keyboard-shortcuts.ui</file>
   </gresource>
 </gresources>

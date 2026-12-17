@@ -610,7 +610,7 @@ class SetupWindow(Adw.Window):
         )
         if self.settings.get_string("selected-tariff-type") == "INTELLIGENT":
             self.complete_next_steps.set_label(
-                "Add your account number in Preferences to see usage history."
+                "Your API key is saved. Add your account number in Preferences to see usage history."
             )
         else:
             self.complete_next_steps.set_label(

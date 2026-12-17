@@ -1129,7 +1129,7 @@ class MainWindow(Adw.ApplicationWindow):
             "view-list-symbolic",
         )
         self.main_view_stack.add_titled_with_icon(plan_scroll, "plan", "Plan", "alarm-symbolic")
-        self.main_view_stack.add_titled_with_icon(self.usage_state_stack, "usage", "Usage", "power-profile-balanced-symbolic")
+        self.main_view_stack.add_titled_with_icon(self.usage_state_stack, "usage", "Usage", "agile-rates-usage-symbolic")
 
         view_switcher = Adw.ViewSwitcher.new()
         view_switcher.set_stack(self.main_view_stack)
@@ -2611,10 +2611,10 @@ class MainWindow(Adw.ApplicationWindow):
                 self._usage_daily_costs = []
                 if state == "key-required":
                     self._set_usage_empty_state("Connect your account",
-                        "Add your Octopus API key and account number to see your usage and costs.")
+                        "Usage needs your Octopus API key and account number. Find your key in the Octopus developer dashboard.")
                 elif state == "account-required":
                     self._set_usage_empty_state("Add your account number",
-                        "Enter the account number from your Octopus bill to see your usage and costs.")
+                        "Usage needs your Octopus API key and account number. Find your account number on your Octopus bill or dashboard.")
                 elif state == "keyring-error":
                     self._set_usage_empty_state("Unable to access your saved API key",
                         "Unlock your keyring or check that the password service is available, then refresh usage history again.")

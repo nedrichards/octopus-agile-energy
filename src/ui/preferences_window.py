@@ -148,7 +148,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         # API Key Section
         api_group = Adw.PreferencesGroup.new()
         api_group.set_title("Octopus Account")
-        api_group.set_description("Intelligent Go requires an API key. Usage history and tariff detection also need your account number.")
+        api_group.set_description("Usage history and tariff detection require both your API key and account number. Intelligent Go prices also require an API key.")
         page.add(api_group)
 
         self.api_key_entry = Adw.PasswordEntryRow.new()

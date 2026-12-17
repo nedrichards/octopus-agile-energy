@@ -48,6 +48,7 @@ class OctopusAgileApp(Adw.Application):
     def __init__(self):
         super().__init__(
             application_id=get_application_id(),
+            resource_base_path="/com/nedrichards/octopusagile",
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._requested_main_view = None
