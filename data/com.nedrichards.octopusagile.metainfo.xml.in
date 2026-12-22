@@ -45,24 +45,56 @@
 
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/d69f51d5882a1608aa1d70f93a655278951f22b4/data/octopus-agile-screenshot.png</image>
-      <caption>View current and upcoming prices</caption>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot.png</image>
+      <caption>Spot negative prices, cheaper hours and evening peaks</caption>
     </screenshot>
-    <screenshot type="default">
-      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/d69f51d5882a1608aa1d70f93a655278951f22b4/data/octopus-agile-screenshot-find.png</image>
-      <caption>Find the cheapest time</caption>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-find.png</image>
+      <caption>Compare an evening wash with the cheapest time to run it</caption>
     </screenshot>
-    <screenshot type="default">
-      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/d69f51d5882a1608aa1d70f93a655278951f22b4/data/octopus-agile-screenshot-small.png</image>
-      <caption>Scale to any screen size</caption>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-usage.png</image>
+      <caption>Track daily electricity use and the average price paid over time</caption>
     </screenshot>
-    <screenshot type="default">
-      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/d69f51d5882a1608aa1d70f93a655278951f22b4/data/octopus-agile-screenshot-dark.png</image>
-      <caption>Follow the price forecast in dark mode</caption>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-cost.png</image>
+      <caption>See daily costs including standing charges</caption>
     </screenshot>
-    <screenshot type="default">
-      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/d69f51d5882a1608aa1d70f93a655278951f22b4/data/octopus-agile-screenshot-usage.png</image>
-      <caption>Review daily electricity use and trends</caption>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-dark.png</image>
+      <caption>Check a negative lunchtime rate in dark mode</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-small.png</image>
+      <caption>Follow half-hourly prices in a narrow window</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-preferences.png</image>
+      <caption>Manage your tariff, account and usage history</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-setup.png</image>
+      <caption>Choose how to set up Agile Rates</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-manual.png</image>
+      <caption>Select a tariff and region without connecting an account</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-account.png</image>
+      <caption>Connect an Octopus account to see meter readings</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-complete.png</image>
+      <caption>Start checking prices once your tariff is set</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-shortcuts.png</image>
+      <caption>Find keyboard shortcuts for navigating charts</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/nedrichards/octopus-agile-energy/main/data/octopus-agile-screenshot-about.png</image>
+      <caption>View the app version and project details</caption>
     </screenshot>
   </screenshots>
 
