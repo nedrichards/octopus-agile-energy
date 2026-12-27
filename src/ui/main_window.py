@@ -517,8 +517,10 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._on_data_fetch_timer()
         now = datetime.now(UTC)
-        if (self.current_price_data and not self.current_price_data["valid_from"] <= now < self.current_price_data["valid_to"]
-                or self.all_prices and not self.current_price_data and not self._price_blocked):
+        if (
+            (self.current_price_data and not self.current_price_data["valid_from"] <= now < self.current_price_data["valid_to"])
+            or (self.all_prices and not self.current_price_data and not self._price_blocked)
+        ):
             self._invalidate_plan()
             self.update_current_price()
         if self.main_view_stack.get_visible_child_name() == "usage":
@@ -2990,7 +2992,8 @@ class MainWindow(Adw.ApplicationWindow):
                 elif partial:
                     message = "Usage refreshed. Some historical readings or prices could not be checked."
                 updated = True
-        except Exception as exc:  # noqa: BLE001 - Worker boundary must release the coordinator.
+        # Keep BLE001 for the stable lint pass. The worker must always release the coordinator.
+        except Exception as exc:  # ruff: ignore[BLE001, rule-codes-in-suppression-comments]
             logger.debug("Usage refresh failed: %s", type(exc).__name__)
             failed = True
         finally:
