@@ -387,7 +387,7 @@ class PriceChartWidget(Gtk.Overlay):
         layout = self.create_pango_layout(text)
         attributes = Pango.AttrList()
         # Exactly 1.0 requests Pango's default scale; every other value is explicit.
-        if scale != 1.0:  # ruff: ignore[float-equality-comparison]
+        if scale != 1.0:
             attributes.insert(Pango.attr_scale_new(scale))
         if weight is not None:
             attributes.insert(Pango.attr_weight_new(weight))
